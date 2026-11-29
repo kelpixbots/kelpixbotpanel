@@ -1,0 +1,305 @@
+const {
+  default: makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion
+} = require('@whiskeysockets/baileys');
+const pino = require('pino');
+const path = require('path');
+const fs = require('fs');
+const qrcode = require('qrcode');
+const os = require('os');
+const db = require('./database');
+const { handleCommand, formatUptime } = require('./commands/baseCommands');
+
+class BotManager {
+  constructor() {
+    this.sessions = new Map();
+    this.io = null;
+    this.reconnectTimers = new Map();
+  }
+
+  setIO(ioInstance) {
+    this.io = ioInstance;
+    this.startGlobalMetricsBroadcast();
+  }
+
+  getConnectedSessionsCount() {
+    let count = 0;
+    for (const session of this.sessions.values()) {
+      if (session.status === 'connected') count++;
+    }
+    return count;
+  }
+
+  getSessionStatus(username) {
+    const s = this.sessions.get(username);
+    if (!s) return { status: 'disconnected', pairingCode: null, qr: null, uptime: '0m' };
+    const uptimeStr = formatUptime(s.connectedAt ? Date.now() - s.connectedAt : 0);
+    return {
+      status: s.status,
+      pairingCode: s.pairingCode,
+      qr: s.qrDataUrl,
+      uptime: uptimeStr
+    };
+  }
+
+  emitToUser(username, event, data) {
+    if (this.io) {
+      this.io.to(`user_${username}`).emit(event, data);
+    }
+  }
+
+  emitUserMetrics(username) {
+    const session = this.sessions.get(username);
+    const user = db.getUser(username);
+    if (!user) return;
+
+    const metrics = db.getMetrics(username) || { total_sent: 0, total_failed: 0 };
+    const slots = db.getUserSlots(username);
+    const activeSlots = slots.filter(s => s.active === 1).length;
+    const uptimeMs = (session && session.connectedAt) ? (Date.now() - session.connectedAt) : 0;
+
+    const memUsage = process.memoryUsage();
+    const ramUsedMB = Math.round(memUsage.rss / (1024 * 1024));
+    const ramTotalGB = (os.totalmem() / (1024 * 1024 * 1024)).toFixed(1);
+
+    const data = {
+      username,
+      status: session ? session.status : 'disconnected',
+      uptime: formatUptime(uptimeMs),
+      total_sent: metrics.total_sent,
+      total_failed: metrics.total_failed,
+      active_slots: activeSlots,
+      max_slots: user.max_slots,
+      ram_used_mb: ramUsedMB,
+      ram_total_gb: ramTotalGB,
+      active_bots: this.getConnectedSessionsCount()
+    };
+
+    this.emitToUser(username, 'metrics_update', data);
+  }
+
+  startGlobalMetricsBroadcast() {
+    setInterval(() => {
+      for (const username of this.sessions.keys()) {
+        this.emitUserMetrics(username);
+      }
+    }, 5000);
+  }
+
+  async startSession(username, requestPairing = false) {
+    const user = db.getUser(username);
+    if (!user || user.status === 'suspended') {
+      return { success: false, message: 'Usuario no existe o está suspendido' };
+    }
+
+    if (this.sessions.has(username)) {
+      const existing = this.sessions.get(username);
+      if (existing.status === 'connected') {
+        return { success: true, message: 'Sesión ya conectada', alreadyConnected: true };
+      }
+    }
+
+    if (this.reconnectTimers.has(username)) {
+      clearTimeout(this.reconnectTimers.get(username));
+      this.reconnectTimers.delete(username);
+    }
+
+    const sessionDir = path.join(__dirname, '..', 'sessions', username);
+    if (!fs.existsSync(sessionDir)) {
+      fs.mkdirSync(sessionDir, { recursive: true });
+    }
+
+    const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+    const { version } = await fetchLatestBaileysVersion();
+
+    const sock = makeWASocket({
+      version,
+      logger: pino({ level: 'silent' }),
+      printQRInTerminal: false,
+      auth: state,
+      browser: ['Ubuntu', 'Chrome', '120.0.6099.109'],
+      syncFullHistory: false
+    });
+
+    const sessionData = {
+      sock,
+      username,
+      phone: user.phone,
+      status: 'connecting',
+      pairingCode: null,
+      qrDataUrl: null,
+      connectedAt: null
+    };
+
+    this.sessions.set(username, sessionData);
+
+    if (requestPairing && !sock.authState.creds.registered) {
+      setTimeout(async () => {
+        try {
+          const cleanPhone = user.phone.replace(/[^0-9]/g, '');
+          const code = await sock.requestPairingCode(cleanPhone);
+          sessionData.pairingCode = code;
+          this.emitToUser(username, 'pairing_code', { code });
+        } catch (err) {
+          console.error(`[Pairing Error] ${username}:`, err.message);
+          this.emitToUser(username, 'session_error', { message: 'Error solicitando Pairing Code' });
+        }
+      }, 1500);
+    }
+
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        try {
+          const qrDataUrl = await qrcode.toDataURL(qr);
+          sessionData.qrDataUrl = qrDataUrl;
+          this.emitToUser(username, 'qr_update', { qr: qrDataUrl });
+        } catch (e) {
+          console.error(`[QR Gen Error] ${username}:`, e.message);
+        }
+      }
+
+      if (connection === 'open') {
+        sessionData.status = 'connected';
+        sessionData.connectedAt = Date.now();
+        sessionData.pairingCode = null;
+        sessionData.qrDataUrl = null;
+        db.updateLastConnected(username);
+
+        this.emitToUser(username, 'connection_status', { status: 'connected' });
+        this.emitUserMetrics(username);
+        console.log(`[Baileys] Sesión lista y conectada: ${username} (+${user.phone})`);
+      }
+
+      if (connection === 'close') {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+
+        sessionData.status = 'disconnected';
+        sessionData.connectedAt = null;
+        this.emitToUser(username, 'connection_status', { status: 'disconnected' });
+
+        if (isLoggedOut) {
+          console.log(`[Baileys] Sesión cerrada permanentemente: ${username}`);
+          db.updateLastError(username, 'Sesión cerrada por el usuario o caducada (LoggedOut)');
+          this.cleanupSessionFolder(username);
+          this.sessions.delete(username);
+        } else {
+          db.updateLastError(username, `Desconexión temporal (${statusCode || 'red'})`);
+          const currentUser = db.getUser(username);
+          if (currentUser && currentUser.status === 'active') {
+            console.log(`[Baileys] Reintentando reconexión en 5s para: ${username}`);
+            const timer = setTimeout(() => {
+              this.startSession(username, false).catch((err) => {
+                console.error(`[Reconnection Error] ${username}:`, err.message);
+              });
+            }, 5000);
+            this.reconnectTimers.set(username, timer);
+          }
+        }
+      }
+    });
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      try {
+        if (type !== 'notify') return;
+        const msg = messages[0];
+        if (!msg || !msg.message) return;
+
+        if (msg.message.audioMessage) return;
+
+        const isFromMe = msg.key.fromMe;
+        const senderJid = msg.key.participant || msg.key.remoteJid || '';
+        const senderPhone = senderJid.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+        const authorizedPhone = user.phone.replace(/[^0-9]/g, '');
+
+        const isOwner = isFromMe || (senderPhone === authorizedPhone);
+        if (!isOwner) return;
+
+        const messageContent = msg.message.conversation ||
+          msg.message.extendedTextMessage?.text ||
+          msg.message.imageMessage?.caption ||
+          '';
+
+        if (!messageContent.startsWith('.')) return;
+
+        const targetJid = msg.key.remoteJid;
+
+        try {
+          await sock.sendMessage(targetJid, {
+            react: { text: '⚡', key: msg.key }
+          });
+        } catch (e) {}
+
+        await handleCommand(sock, msg, messageContent, sessionData, this);
+
+        try {
+          await sock.sendMessage(targetJid, {
+            react: { text: '✅', key: msg.key }
+          });
+        } catch (e) {}
+
+      } catch (err) {
+        console.error(`[Command Error Handler] ${username}:`, err.message);
+        try {
+          const msg = messages[0];
+          if (msg && msg.key) {
+            await sock.sendMessage(msg.key.remoteJid, {
+              react: { text: '❌', key: msg.key }
+            });
+          }
+        } catch (e) {}
+      }
+    });
+
+    return { success: true, message: 'Motor de sesión Baileys inicializado' };
+  }
+
+  async logoutSession(username) {
+    const session = this.sessions.get(username);
+    if (session && session.sock) {
+      try {
+        await session.sock.logout();
+      } catch (e) {}
+    }
+    this.cleanupSessionFolder(username);
+    this.sessions.delete(username);
+    this.emitToUser(username, 'connection_status', { status: 'disconnected' });
+    return { success: true, message: 'Sesión desvinculada exitosamente' };
+  }
+
+  cleanupSessionFolder(username) {
+    const sessionDir = path.join(__dirname, '..', 'sessions', username);
+    try {
+      if (fs.existsSync(sessionDir)) {
+        fs.rmSync(sessionDir, { recursive: true, force: true });
+      }
+    } catch (e) {
+      console.error(`[Cleanup Error] ${username}:`, e.message);
+    }
+  }
+
+  initAllActiveSessions() {
+    console.log('[BotManager] Restaurando sesiones guardadas...');
+    const users = db.getAllUsers();
+    for (const user of users) {
+      if (user.status === 'active') {
+        const sessionDir = path.join(__dirname, '..', 'sessions', user.username);
+        const credsFile = path.join(sessionDir, 'creds.json');
+        if (fs.existsSync(credsFile)) {
+          console.log(`[BotManager] Autoconectando sesión: ${user.username}`);
+          this.startSession(user.username, false).catch(err => {
+            console.error(`[Boot Error] ${user.username}:`, err.message);
+          });
+        }
+      }
+    }
+  }
+}
+
+module.exports = new BotManager();
