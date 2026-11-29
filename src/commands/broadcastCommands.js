@@ -154,22 +154,10 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
   const cmd = parts[0].toLowerCase();
   const slotArg = parseInt(parts[1], 10);
 
-  if (cmd === '.settexto') {
+  // 1. .setslot <slot> [texto] (COMANDO TODO-EN-UNO: FOTO Y/O TEXTO)
+  if (cmd === '.setslot' || cmd === '.settexto' || cmd === '.setimagen') {
     if (isNaN(slotArg) || slotArg < 1 || slotArg > user.max_slots) {
       return await sock.sendMessage(remoteJid, { text: `❌ Número de slot inválido. Elige del 1 al ${user.max_slots}.` }, { quoted: msg });
-    }
-    const messageText = parts.slice(2).join(' ');
-    if (!messageText) {
-      return await sock.sendMessage(remoteJid, { text: `❌ Debes incluir el mensaje publicitario.\nEjemplo: *.settexto ${slotArg} Promoción 2x1 solo hoy*` }, { quoted: msg });
-    }
-
-    db.setSlotText(username, slotArg, messageText);
-    return await sock.sendMessage(remoteJid, { text: `✅ *Texto guardado en Slot ${slotArg}*\n\n"${messageText}"` }, { quoted: msg });
-  }
-
-  if (cmd === '.setimagen') {
-    if (isNaN(slotArg) || slotArg < 1 || slotArg > user.max_slots) {
-      return await sock.sendMessage(remoteJid, { text: `❌ Indica el slot. Ejemplo: *.setimagen 1* (enviándolo con una foto o respondiendo a una foto).` }, { quoted: msg });
     }
 
     let imageMsg = msg.message?.imageMessage;
@@ -180,55 +168,76 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
       targetMessageObj = msg;
     } else if (quotedMsg) {
       targetMessageObj = { message: { imageMessage: quotedMsg } };
-    } else {
-      return await sock.sendMessage(remoteJid, {
-        text: `❌ Para asignar una imagen al slot ${slotArg}:\n1️⃣ Envía la foto con el pie: *.setimagen ${slotArg}*\n2️⃣ O responde a una foto con: *.setimagen ${slotArg}*`
-      }, { quoted: msg });
     }
 
-    try {
-      await sock.sendMessage(remoteJid, { text: `⏳ Optimizando imagen con Sharp para el Slot ${slotArg}...` });
+    const messageText = parts.slice(2).join(' ').trim();
+    let savedImage = false;
+    let sizeKB = 0;
 
-      const buffer = await downloadMediaMessage(
-        targetMessageObj,
-        'buffer',
-        {},
-        { reuploadRequest: sock.updateMediaMessage }
-      );
+    // Procesar imagen si existe
+    if (targetMessageObj) {
+      try {
+        const buffer = await downloadMediaMessage(
+          targetMessageObj,
+          'buffer',
+          {},
+          { reuploadRequest: sock.updateMediaMessage }
+        );
 
-      let compressedBuffer = await sharp(buffer)
-        .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true })
-        .jpeg({ quality: 78, progressive: true })
-        .toBuffer();
-
-      if (compressedBuffer.length > 200 * 1024) {
-        compressedBuffer = await sharp(buffer)
-          .resize({ width: 1024, height: 1024, fit: 'inside', withoutEnlargement: true })
-          .jpeg({ quality: 65 })
+        let compressedBuffer = await sharp(buffer)
+          .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true })
+          .jpeg({ quality: 78, progressive: true })
           .toBuffer();
+
+        if (compressedBuffer.length > 200 * 1024) {
+          compressedBuffer = await sharp(buffer)
+            .resize({ width: 1024, height: 1024, fit: 'inside', withoutEnlargement: true })
+            .jpeg({ quality: 65 })
+            .toBuffer();
+        }
+
+        const userUploadDir = path.join(__dirname, '..', 'uploads', username);
+        if (!fs.existsSync(userUploadDir)) {
+          fs.mkdirSync(userUploadDir, { recursive: true });
+        }
+
+        const filePath = path.join(userUploadDir, `slot_${slotArg}.jpg`);
+        fs.writeFileSync(filePath, compressedBuffer);
+        db.setSlotImage(username, slotArg, filePath);
+        sizeKB = Math.round(compressedBuffer.length / 1024);
+        savedImage = true;
+      } catch (err) {
+        console.error('[Error Sharp SetSlot]', err);
       }
+    }
 
-      const userUploadDir = path.join(__dirname, '..', 'uploads', username);
-      if (!fs.existsSync(userUploadDir)) {
-        fs.mkdirSync(userUploadDir, { recursive: true });
-      }
+    // Procesar texto si fue proporcionado
+    if (messageText) {
+      db.setSlotText(username, slotArg, messageText);
+    }
 
-      const filePath = path.join(userUploadDir, `slot_${slotArg}.jpg`);
-      fs.writeFileSync(filePath, compressedBuffer);
-
-      db.setSlotImage(username, slotArg, filePath);
-      const sizeKB = Math.round(compressedBuffer.length / 1024);
-
+    // Respuesta personalizada según lo que se configuró
+    if (savedImage && messageText) {
       return await sock.sendMessage(remoteJid, {
-        text: `✅ *Imagen asignada al Slot ${slotArg}*\n📦 Peso optimizado: *${sizeKB} KB* (Anti-ban seguro < 200 KB)`
+        text: `✅ *Slot ${slotArg} configurado al 100%*\n\n📝 *Texto:* "${messageText}"\n🖼️ *Imagen:* Optimizada a ${sizeKB} KB`
       }, { quoted: msg });
-    } catch (err) {
-      console.error('[Error Sharp SetImagen]', err);
-      return await sock.sendMessage(remoteJid, { text: `❌ Error al procesar la imagen: ${err.message}` }, { quoted: msg });
+    } else if (savedImage) {
+      return await sock.sendMessage(remoteJid, {
+        text: `✅ *Imagen asignada al Slot ${slotArg}*\n📦 Peso optimizado: *${sizeKB} KB* (< 200 KB seguro)`
+      }, { quoted: msg });
+    } else if (messageText) {
+      return await sock.sendMessage(remoteJid, {
+        text: `✅ *Texto guardado en Slot ${slotArg}*\n\n"${messageText}"`
+      }, { quoted: msg });
+    } else {
+      return await sock.sendMessage(remoteJid, {
+        text: `❌ Para configurar el Slot ${slotArg}:\n• Envía una foto con el texto: *.setslot ${slotArg} Tu anuncio*\n• O envía solo texto: *.setslot ${slotArg} Tu anuncio*`
+      }, { quoted: msg });
     }
   }
 
-  if (cmd === '.vertexto') {
+  // 2. .vertexto <slot> / .verslot <slot>
+  if (cmd === '.vertexto' || cmd === '.verslot') {
     if (isNaN(slotArg)) return;
     const slot = db.getSlot(username, slotArg);
     if (!slot || (!slot.text && !slot.image_path)) {
@@ -237,13 +246,14 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
 
     let txt = `📋 *CONTENIDO DEL SLOT ${slotArg}*\n\n`;
     txt += `📝 *Texto:* ${slot.text || '_Sin texto asignado_'}\n`;
-    txt += `🖼️ *Imagen:* ${slot.image_path ? 'Sí adjunta (' + Math.round(fs.statSync(slot.image_path).size / 1024) + ' KB)' : 'Ninguna'}\n`;
+    txt += `🖼️ *Imagen:* ${slot.image_path && fs.existsSync(slot.image_path) ? 'Sí adjunta (' + Math.round(fs.statSync(slot.image_path).size / 1024) + ' KB)' : 'Ninguna'}\n`;
     txt += `⏱️ *Programación:* ${slot.schedule_type === 'fixed' ? 'Fija [' + slot.fixed_hours + ']' : 'Cada ' + slot.interval_minutes + 'm'}\n`;
     txt += `🟢 *Estado:* ${slot.active === 1 ? 'Activo' : 'Detenido'}`;
 
     return await sock.sendMessage(remoteJid, { text: txt }, { quoted: msg });
   }
 
+  // 3. Borrar contenido
   if (cmd === '.borrartexto') {
     if (isNaN(slotArg)) return;
     db.clearSlotText(username, slotArg);
@@ -256,6 +266,14 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
     return await sock.sendMessage(remoteJid, { text: `🗑️ Imagen del Slot ${slotArg} eliminada.` }, { quoted: msg });
   }
 
+  if (cmd === '.borrarslot') {
+    if (isNaN(slotArg)) return;
+    db.clearSlotText(username, slotArg);
+    db.clearSlotImage(username, slotArg);
+    return await sock.sendMessage(remoteJid, { text: `🗑️ Slot ${slotArg} reiniciado por completo (texto e imagen borrados).` }, { quoted: msg });
+  }
+
+  // 4. .listagrupos
   if (cmd === '.listagrupos') {
     await sock.sendMessage(remoteJid, { text: `🔍 Consultando tus grupos en WhatsApp...` });
     try {
@@ -286,7 +304,8 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
     }
   }
 
-  if (cmd === '.grupospam') {
+  // 5. .grupospam <slot>
+  if (cmd === '.grupospam' || cmd === '.gruposlot') {
     if (isNaN(slotArg) || !parts[2]) {
       return await sock.sendMessage(remoteJid, {
         text: `❌ Formato: *.grupospam ${slotArg || 1} todos* o *.grupospam ${slotArg || 1} 1,3,5-10*`
@@ -313,6 +332,7 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
     }, { quoted: msg });
   }
 
+  // 6. .vergrupos <slot>
   if (cmd === '.vergrupos') {
     if (isNaN(slotArg)) return;
     const slot = db.getSlot(username, slotArg);
@@ -329,7 +349,8 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
     return await sock.sendMessage(remoteJid, { text: txt }, { quoted: msg });
   }
 
-  if (cmd === '.tiempospam') {
+  // 7. .tiempospam <slot> <tiempo> (4h a 24h)
+  if (cmd === '.tiempospam' || cmd === '.tiemposlot') {
     if (isNaN(slotArg) || !parts[2]) {
       return await sock.sendMessage(remoteJid, {
         text: `❌ Formato: *.tiempospam <slot> <tiempo>*\nEjemplos: *.tiempospam 1 4h* o *.tiempospam 1 6h30m*`
@@ -355,7 +376,8 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
     }, { quoted: msg });
   }
 
-  if (cmd === '.horaspam') {
+  // 8. .horaspam <slot> <horas>
+  if (cmd === '.horaspam' || cmd === '.horaslot') {
     if (isNaN(slotArg) || !parts[2]) {
       return await sock.sendMessage(remoteJid, {
         text: `❌ Formato: *.horaspam <slot> <HH:MM,HH:MM,...>*\nEjemplo: *.horaspam 1 09:00,15:00,21:00*`
@@ -373,7 +395,8 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
     }, { quoted: msg });
   }
 
-  if (cmd === '.probarspam') {
+  // 9. .probarspam <slot> / .probarslot <slot>
+  if (cmd === '.probarspam' || cmd === '.probarslot') {
     if (isNaN(slotArg)) return;
     const slot = db.getSlot(username, slotArg);
     if (!slot || (!slot.text && !slot.image_path)) {
@@ -394,11 +417,12 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
     return;
   }
 
-  if (cmd === '.iniciarspam') {
+  // 10. .iniciarspam <slot> / .iniciarslot <slot>
+  if (cmd === '.iniciarspam' || cmd === '.iniciarslot') {
     if (isNaN(slotArg)) return;
     const slot = db.getSlot(username, slotArg);
     if (!slot || (!slot.text && !slot.image_path)) {
-      return await sock.sendMessage(remoteJid, { text: `❌ Configura primero el texto (.settexto ${slotArg}) o imagen (.setimagen ${slotArg}) antes de iniciar.` }, { quoted: msg });
+      return await sock.sendMessage(remoteJid, { text: `❌ Configura primero el anuncio con *.setslot ${slotArg} <texto y/o foto>* antes de iniciar.` }, { quoted: msg });
     }
 
     const targetGroups = JSON.parse(slot.target_groups || '[]');
@@ -419,7 +443,8 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
     }, { quoted: msg });
   }
 
-  if (cmd === '.detenerspam') {
+  // 11. .detenerspam <slot> / .detenerslot <slot>
+  if (cmd === '.detenerspam' || cmd === '.detenerslot') {
     if (isNaN(slotArg)) return;
     db.setSlotActive(username, slotArg, false, null);
     return await sock.sendMessage(remoteJid, { text: `⏸️ *Slot ${slotArg} DETENIDO.* Se han pausado los envíos automáticos.` }, { quoted: msg });
