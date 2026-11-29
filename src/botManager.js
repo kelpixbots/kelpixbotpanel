@@ -1,3 +1,4 @@
+cat << 'EOF' > src/botManager.js
 const {
   default: makeWASocket,
   useMultiFileAuthState,
@@ -228,18 +229,12 @@ class BotManager {
 
         if (!messageContent.startsWith('.')) return;
 
-        const targetJid = msg.key.remoteJid;
-
-        try {
-          await sock.sendMessage(targetJid, {
-            react: { text: '⚡', key: msg.key }
-          });
-        } catch (e) {}
-
+        // Ejecutar comando
         await handleCommand(sock, msg, messageContent, sessionData, this);
 
+        // Reacción única y limpia al completar con éxito
         try {
-          await sock.sendMessage(targetJid, {
+          await sock.sendMessage(msg.key.remoteJid, {
             react: { text: '✅', key: msg.key }
           });
         } catch (e) {}
@@ -303,3 +298,4 @@ class BotManager {
 }
 
 module.exports = new BotManager();
+EOF
