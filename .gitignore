@@ -1,21 +1,12 @@
-# Dependencias
 node_modules/
 package-lock.json
-
-# Entorno y variables secretas
 .env
-
-# Sesiones de WhatsApp (Credenciales Baileys)
 sessions/
 sessions/*
-
-# Base de datos SQLite y respaldos
 data/
 *.db
 *.db-wal
 *.db-shm
-
-# Multimedia y temporales
 uploads/
 *.log
 .DS_Store

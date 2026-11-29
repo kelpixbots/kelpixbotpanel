@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Admin Panel - Bot Maestro</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --card: #131b2e;
+      --border: #23304c;
+      --primary: #25d366;
+      --danger: #ef4444;
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: var(--bg); color: var(--text); padding: 24px; min-height: 100vh; }
+    .header { max-width: 1100px; margin: 0 auto 24px auto; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 16px; }
+    .container { max-width: 1100px; margin: 0 auto; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 24px; }
+    input { background: #070a12; border: 1px solid var(--border); color: #fff; padding: 10px 14px; border-radius: 6px; outline: none; }
+    input:focus { border-color: var(--primary); }
+    button { background: var(--primary); color: #000; border: none; padding: 10px 16px; border-radius: 6px; font-weight: 600; cursor: pointer; }
+    button:hover { opacity: 0.9; }
+    .btn-danger { background: var(--danger); color: #fff; }
+    .btn-warn { background: #eab308; color: #000; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.9rem; }
+    th, td { padding: 12px; text-align: left; border-bottom: 1px solid var(--border); }
+    th { color: var(--text-muted); font-size: 0.8rem; text-transform: uppercase; }
+    .badge { padding: 4px 8px; border-radius: 12px; font-size: 0.75rem; font-weight: bold; }
+    .badge-on { background: rgba(37,211,102,0.2); color: #4ade80; }
+    .badge-off { background: rgba(239,68,68,0.2); color: #f87171; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+
+  <div id="login-modal" class="card" style="max-width: 400px; margin: 100px auto; text-align: center;">
+    <h2 style="margin-bottom: 12px;">Acceso Administrador</h2>
+    <input type="password" id="admin-pass" placeholder="Contraseña Maestra" style="width: 100%; margin-bottom: 12px;">
+    <button onclick="authAdmin()" style="width: 100%;">Entrar</button>
+  </div>
+
+  <div id="admin-view" class="hidden">
+    <div class="header">
+      <div>
+        <h1>Bot Maestro - Gestión de Cuentas</h1>
+        <p style="color: var(--text-muted); font-size: 0.85rem;">Control multi-sesión de WhatsApp</p>
+      </div>
+      <button onclick="logoutAdmin()" class="btn-danger">Cerrar Sesión</button>
+    </div>
+
+    <div class="container">
+      <div class="card">
+        <h3 style="margin-bottom: 14px;">Dar de Alta Nuevo Cliente</h3>
+        <form id="create-user-form" onsubmit="createUser(event)" style="display: flex; gap: 12px; flex-wrap: wrap;">
+          <input type="text" id="new-user" placeholder="Usuario (ej. clandestino)" required style="flex: 1;">
+          <input type="text" id="new-phone" placeholder="Teléfono con lada (ej. 5218184718269)" required style="flex: 1.5;">
+          <input type="number" id="new-slots" placeholder="Máx slots" value="100" style="width: 100px;">
+          <button type="submit">+ Crear Cliente</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+          <h3>Clientes Registrados</h3>
+          <button onclick="loadUsers()" style="background: #23304c; color: #fff;">↻ Actualizar</button>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Usuario</th>
+              <th>Teléfono</th>
+              <th>Estado Cuenta</th>
+              <th>WhatsApp</th>
+              <th>Uptime</th>
+              <th>Slots</th>
+              <th>Enviados / Fallidos</th>
+              <th>Acciones</th>
+            </tr>
+          </thead>
+          <tbody id="users-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let token = localStorage.getItem('bm_admin_token') || '';
+
+    if (token) {
+      checkAuth();
+    }
+
+    async function authAdmin() {
+      const pass = document.getElementById('admin-pass').value;
+      const res = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: pass })
+      });
+      if (res.ok) {
+        token = pass;
+        localStorage.setItem('bm_admin_token', token);
+        document.getElementById('login-modal').classList.add('hidden');
+        document.getElementById('admin-view').classList.remove('hidden');
+        loadUsers();
+      } else {
+        alert('Contraseña Incorrecta');
+      }
+    }
+
+    async function checkAuth() {
+      const res = await fetch('/api/admin/users', {
+        headers: { 'x-admin-password': token }
+      });
+      if (res.ok) {
+        document.getElementById('login-modal').classList.add('hidden');
+        document.getElementById('admin-view').classList.remove('hidden');
+        loadUsers();
+      } else {
+        localStorage.removeItem('bm_admin_token');
+      }
+    }
+
+    function logoutAdmin() {
+      localStorage.removeItem('bm_admin_token');
+      location.reload();
+    }
+
+    async function loadUsers() {
+      const res = await fetch('/api/admin/users', {
+        headers: { 'x-admin-password': token }
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      const tbody = document.getElementById('users-tbody');
+      tbody.innerHTML = '';
+
+      data.users.forEach(u => {
+        const tr = document.createElement('tr');
+        const isOnline = u.live_status === 'connected';
+        const isSuspended = u.status === 'suspended';
+
+        tr.innerHTML = `
+          <td><strong>${u.username}</strong></td>
+          <td>+${u.phone}</td>
+          <td>
+            <span class="badge ${isSuspended ? 'badge-off' : 'badge-on'}">
+              ${u.status.toUpperCase()}
+            </span>
+          </td>
+          <td>
+            <span class="badge ${isOnline ? 'badge-on' : 'badge-off'}">
+              ${isOnline ? 'CONECTADO' : 'DESCONECTADO'}
+            </span>
+          </td>
+          <td>${u.uptime || '0m'}</td>
+          <td>${u.max_slots}</td>
+          <td>📨 ${u.total_sent} · ❌ ${u.total_failed}</td>
+          <td>
+            <button onclick="toggleStatus('${u.username}', '${isSuspended ? 'active' : 'suspended'}')" class="${isSuspended ? 'btn-warn' : 'btn-danger'}" style="padding: 4px 8px; font-size: 0.75rem;">
+              ${isSuspended ? 'Activar' : 'Suspender'}
+            </button>
+            <button onclick="deleteUser('${u.username}')" class="btn-danger" style="padding: 4px 8px; font-size: 0.75rem;">
+              Eliminar
+            </button>
+          </td>
+        `;
+        tbody.appendChild(tr);
+      });
+    }
+
+    async function createUser(e) {
+      e.preventDefault();
+      const username = document.getElementById('new-user').value.trim();
+      const phone = document.getElementById('new-phone').value.trim();
+      const max_slots = document.getElementById('new-slots').value;
+
+      const res = await fetch('/api/admin/users', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-admin-password': token
+        },
+        body: JSON.stringify({ username, phone, max_slots })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alert(data.error);
+      } else {
+        document.getElementById('create-user-form').reset();
+        loadUsers();
+      }
+    }
+
+    async function toggleStatus(username, newStatus) {
+      await fetch(`/api/admin/users/${username}/status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-admin-password': token
+        },
+        body: JSON.stringify({ status: newStatus })
+      });
+      loadUsers();
+    }
+
+    async function deleteUser(username) {
+      if (!confirm(`¿Eliminar a ${username}? Esta acción cerrará su sesión y limpiará sus datos.`)) return;
+      await fetch(`/api/admin/users/${username}`, {
+        method: 'DELETE',
+        headers: { 'x-admin-password': token }
+      });
+      loadUsers();
+    }
+  </script>
+</body>
+</html>

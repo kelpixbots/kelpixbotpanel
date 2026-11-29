@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bot Maestro - WhatsApp Automation</title>
+  <script src="/socket.io/socket.io.js"></script>
+  <style>
+    :root {
+      --bg: #090d16;
+      --card-bg: #121826;
+      --border: #232d42;
+      --primary: #25d366;
+      --primary-hover: #1ebd5a;
+      --accent: #3b82f6;
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: var(--bg); color: var(--text); min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 20px; }
+    .container { width: 100%; max-width: 500px; background: var(--card-bg); border: 1px solid var(--border); border-radius: 16px; padding: 28px; box-shadow: 0 20px 40px rgba(0,0,0,0.5); }
+    h1, h2 { text-align: center; margin-bottom: 8px; font-weight: 700; }
+    p.subtitle { text-align: center; color: var(--text-muted); font-size: 0.9rem; margin-bottom: 24px; }
+    .form-group { margin-bottom: 16px; }
+    label { display: block; font-size: 0.85rem; color: var(--text-muted); margin-bottom: 6px; }
+    input { width: 100%; background: #0b0f19; border: 1px solid var(--border); color: #fff; padding: 12px 14px; border-radius: 8px; font-size: 1rem; outline: none; }
+    input:focus { border-color: var(--primary); }
+    button { width: 100%; background: var(--primary); color: #000; border: none; padding: 13px; border-radius: 8px; font-size: 1rem; font-weight: 600; cursor: pointer; transition: all 0.2s; }
+    button:hover { background: var(--primary-hover); }
+    .btn-secondary { background: transparent; border: 1px solid var(--border); color: var(--text); margin-top: 8px; }
+    .btn-secondary:hover { background: #1c2438; }
+    .btn-danger { background: var(--danger); color: #fff; margin-top: 16px; }
+    .btn-danger:hover { background: #dc2626; }
+    .hidden { display: none; }
+    .alert { padding: 12px; border-radius: 8px; font-size: 0.9rem; margin-bottom: 16px; text-align: center; }
+    .alert-error { background: rgba(239, 68, 68, 0.15); border: 1px solid var(--danger); color: #fca5a5; }
+    .pairing-box { background: #0b0f19; border: 2px dashed var(--accent); border-radius: 12px; padding: 20px; text-align: center; margin: 20px 0; }
+    .code-display { font-size: 2.2rem; letter-spacing: 6px; font-weight: 800; color: #60a5fa; font-family: monospace; margin: 10px 0; }
+    .qr-box { text-align: center; margin: 16px 0; }
+    .qr-box img { max-width: 220px; border-radius: 12px; border: 4px solid #fff; }
+    .status-badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; border-radius: 20px; font-size: 0.85rem; font-weight: 600; }
+    .status-online { background: rgba(37, 211, 102, 0.15); color: var(--primary); }
+    .status-offline { background: rgba(239, 68, 68, 0.15); color: var(--danger); }
+    .grid-metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 20px 0; }
+    .metric-card { background: #0b0f19; border: 1px solid var(--border); border-radius: 10px; padding: 14px; text-align: center; }
+    .metric-card .num { font-size: 1.6rem; font-weight: 700; margin-top: 4px; }
+  </style>
+</head>
+<body>
+
+  <div class="container" id="view-login">
+    <h1>Bot Maestro</h1>
+    <p class="subtitle">Ingresa con tus credenciales de cliente autorizado</p>
+    <div id="login-error" class="alert alert-error hidden"></div>
+    <div class="form-group">
+      <label>Usuario Único</label>
+      <input type="text" id="login-user" placeholder="ej. clandestino">
+    </div>
+    <div class="form-group">
+      <label>Teléfono (con lada, sin +)</label>
+      <input type="text" id="login-phone" placeholder="ej. 5218184718269">
+    </div>
+    <button onclick="loginClient()">Acceder a mi Bot</button>
+  </div>
+
+  <div class="container hidden" id="view-connect">
+    <h2>Vincular WhatsApp</h2>
+    <p class="subtitle" id="connect-sub">Generando código de vinculación...</p>
+    <div class="pairing-box" id="box-pairing">
+      <div style="font-size: 0.85rem; color: var(--text-muted);">CÓDIGO DE 8 DÍGITOS</div>
+      <div class="code-display" id="pairing-code">--------</div>
+      <button onclick="copiarCodigo()" class="btn-secondary" style="font-size: 0.85rem; padding: 8px;">Copiar Código</button>
+    </div>
+    <div class="qr-box hidden" id="box-qr">
+      <img id="qr-img" src="" alt="Código QR">
+      <p style="font-size: 0.8rem; color: var(--text-muted); margin-top: 8px;">Escanea desde Dispositivos Vinculados</p>
+    </div>
+    <button onclick="toggleQR()" class="btn-secondary" id="btn-toggle-qr">Escanear por QR en su lugar</button>
+  </div>
+
+  <div class="container hidden" id="view-dashboard">
+    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
+      <div>
+        <h2 id="dash-user" style="text-align: left; margin: 0;">Usuario</h2>
+        <span id="dash-phone" style="font-size: 0.85rem; color: var(--text-muted);">+52...</span>
+      </div>
+      <span class="status-badge status-online" id="dash-status">● En Línea</span>
+    </div>
+    <div class="grid-metrics">
+      <div class="metric-card">
+        <div style="font-size: 0.75rem; color: var(--text-muted);">TIEMPO ACTIVO</div>
+        <div class="num" id="metric-uptime" style="color: var(--primary);">0m</div>
+      </div>
+      <div class="metric-card">
+        <div style="font-size: 0.75rem; color: var(--text-muted);">SLOTS USADOS</div>
+        <div class="num" id="metric-slots">0 / 100</div>
+      </div>
+      <div class="metric-card">
+        <div style="font-size: 0.75rem; color: var(--text-muted);">ENVIADOS</div>
+        <div class="num" id="metric-sent" style="color: #60a5fa;">0</div>
+      </div>
+      <div class="metric-card">
+        <div style="font-size: 0.75rem; color: var(--text-muted);">FALLIDOS</div>
+        <div class="num" id="metric-failed" style="color: var(--danger);">0</div>
+      </div>
+    </div>
+    <div class="metric-card" style="margin-bottom: 16px; text-align: left; display: flex; justify-content: space-between;">
+      <span style="font-size: 0.85rem; color: var(--text-muted);">RAM en VPS:</span>
+      <span id="metric-ram" style="font-size: 0.85rem; font-weight: 600;">-- MB / -- GB</span>
+    </div>
+    <button onclick="logoutWhatsApp()" class="btn-danger">Desvincular WhatsApp</button>
+  </div>
+
+  <script>
+    const socket = io();
+    let currentUser = null;
+    let currentPhone = null;
+
+    async function loginClient() {
+      const username = document.getElementById('login-user').value.trim();
+      const phone = document.getElementById('login-phone').value.trim();
+      const errBox = document.getElementById('login-error');
+      errBox.classList.add('hidden');
+
+      if (!username || !phone) {
+        errBox.textContent = 'Completa todos los campos';
+        errBox.classList.remove('hidden');
+        return;
+      }
+
+      try {
+        const res = await fetch('/api/client/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, phone })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error);
+
+        currentUser = data.user.username;
+        currentPhone = data.user.phone;
+
+        socket.emit('join_user', currentUser);
+
+        if (data.sessionStatus === 'connected') {
+          showView('dashboard');
+        } else {
+          showView('connect');
+          requestPairing();
+        }
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove('hidden');
+      }
+    }
+
+    async function requestPairing() {
+      document.getElementById('pairing-code').textContent = 'PIDIENDO...';
+      try {
+        await fetch('/api/client/request-pairing', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: currentUser, phone: currentPhone })
+        });
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    function toggleQR() {
+      const boxQR = document.getElementById('box-qr');
+      const boxPairing = document.getElementById('box-pairing');
+      const btn = document.getElementById('btn-toggle-qr');
+      if (boxQR.classList.contains('hidden')) {
+        boxQR.classList.remove('hidden');
+        boxPairing.classList.add('hidden');
+        btn.textContent = 'Usar Código de 8 Dígitos';
+      } else {
+        boxQR.classList.add('hidden');
+        boxPairing.classList.remove('hidden');
+        btn.textContent = 'Escanear por QR en su lugar';
+      }
+    }
+
+    function copiarCodigo() {
+      const code = document.getElementById('pairing-code').textContent;
+      navigator.clipboard.writeText(code);
+      alert('Código copiado al portapapeles');
+    }
+
+    async function logoutWhatsApp() {
+      if (!confirm('¿Deseas desvincular tu sesión de WhatsApp?')) return;
+      await fetch('/api/client/logout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: currentUser })
+      });
+      location.reload();
+    }
+
+    function showView(view) {
+      document.getElementById('view-login').classList.add('hidden');
+      document.getElementById('view-connect').classList.add('hidden');
+      document.getElementById('view-dashboard').classList.add('hidden');
+
+      if (view === 'login') document.getElementById('view-login').classList.remove('hidden');
+      if (view === 'connect') document.getElementById('view-connect').classList.remove('hidden');
+      if (view === 'dashboard') {
+        document.getElementById('dash-user').textContent = currentUser;
+        document.getElementById('dash-phone').textContent = '+' + currentPhone;
+        document.getElementById('view-dashboard').classList.remove('hidden');
+      }
+    }
+
+    socket.on('pairing_code', (data) => {
+      document.getElementById('pairing-code').textContent = data.code;
+    });
+
+    socket.on('qr_update', (data) => {
+      document.getElementById('qr-img').src = data.qr;
+    });
+
+    socket.on('connection_status', (data) => {
+      if (data.status === 'connected') {
+        showView('dashboard');
+      } else {
+        const badge = document.getElementById('dash-status');
+        if (badge) {
+          badge.className = 'status-badge status-offline';
+          badge.textContent = '● Desconectado';
+        }
+      }
+    });
+
+    socket.on('metrics_update', (m) => {
+      if (!currentUser || m.username !== currentUser) return;
+      document.getElementById('metric-uptime').textContent = m.uptime;
+      document.getElementById('metric-slots').textContent = `${m.active_slots} / ${m.max_slots}`;
+      document.getElementById('metric-sent').textContent = m.total_sent;
+      document.getElementById('metric-failed').textContent = m.total_failed;
+      document.getElementById('metric-ram').textContent = `${m.ram_used_mb} MB / ${m.ram_total_gb} GB`;
+
+      const badge = document.getElementById('dash-status');
+      if (m.status === 'connected') {
+        badge.className = 'status-badge status-online';
+        badge.textContent = '● En Línea';
+      } else {
+        badge.className = 'status-badge status-offline';
+        badge.textContent = '● Desconectado';
+      }
+    });
+  </script>
+</body>
+</html>
