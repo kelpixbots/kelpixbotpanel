@@ -152,7 +152,7 @@ class BotManager {
       this.reconnectTimers.delete(username);
     }
 
-    const sessionDir = path.join(__dirname, '..', 'sessions', username);
+    const sessionDir = process.env.RAILWAY_ENVIRONMENT ? path.join(__dirname, '..', 'data', 'sessions', username) : path.join(__dirname, '..', 'sessions', username);
     if (!fs.existsSync(sessionDir)) {
       fs.mkdirSync(sessionDir, { recursive: true });
     }
@@ -404,7 +404,7 @@ class BotManager {
   }
 
   cleanupSessionFolder(username) {
-    const sessionDir = path.join(__dirname, '..', 'sessions', username);
+    const sessionDir = process.env.RAILWAY_ENVIRONMENT ? path.join(__dirname, '..', 'data', 'sessions', username) : path.join(__dirname, '..', 'sessions', username);
     try {
       if (fs.existsSync(sessionDir)) {
         fs.rmSync(sessionDir, { recursive: true, force: true });
