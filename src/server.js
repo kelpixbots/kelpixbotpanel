@@ -88,6 +88,16 @@ app.patch('/api/admin/users/:username/status', adminAuth, async (req, res) => {
   res.json({ success: true, username, status });
 });
 
+// Endpoint para activar/desactivar paquetes por usuario
+app.patch('/api/admin/users/:username/modules', adminAuth, (req, res) => {
+  const { username } = req.params;
+  const { mod_diffusion, mod_ai_sales, mod_group_admin } = req.body;
+
+  db.updateUserModules(username, { mod_diffusion, mod_ai_sales, mod_group_admin });
+  botManager.emitUserMetrics(username);
+  res.json({ success: true, username, modules: { mod_diffusion, mod_ai_sales, mod_group_admin } });
+});
+
 app.delete('/api/admin/users/:username', adminAuth, async (req, res) => {
   const { username } = req.params;
   await botManager.logoutSession(username);

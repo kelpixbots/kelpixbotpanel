@@ -22,6 +22,10 @@ db.exec(`
     phone TEXT NOT NULL,
     status TEXT DEFAULT 'active' CHECK(status IN ('active', 'suspended')),
     max_slots INTEGER DEFAULT 100,
+    mod_diffusion INTEGER DEFAULT 1,
+    mod_ai_sales INTEGER DEFAULT 1,
+    mod_group_admin INTEGER DEFAULT 1,
+    ai_active INTEGER DEFAULT 1,
     theme TEXT DEFAULT 'dark',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
@@ -60,6 +64,7 @@ db.exec(`
     item_number INTEGER NOT NULL,
     content TEXT NOT NULL,
     image_path TEXT,
+    UNIQUE(username, type, item_number),
     FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE
   );
 
@@ -71,7 +76,25 @@ db.exec(`
     PRIMARY KEY(username, group_index),
     FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE
   );
+
+  CREATE TABLE IF NOT EXISTS group_settings (
+    group_jid TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    antilink INTEGER DEFAULT 0,
+    welcome INTEGER DEFAULT 0,
+    welcome_text TEXT,
+    bye_text TEXT,
+    admin_only_bot INTEGER DEFAULT 0,
+    schedule_text TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(username) REFERENCES users(username) ON DELETE CASCADE
+  );
 `);
+
+try { db.exec('ALTER TABLE users ADD COLUMN mod_diffusion INTEGER DEFAULT 1'); } catch (e) {}
+try { db.exec('ALTER TABLE users ADD COLUMN mod_ai_sales INTEGER DEFAULT 1'); } catch (e) {}
+try { db.exec('ALTER TABLE users ADD COLUMN mod_group_admin INTEGER DEFAULT 1'); } catch (e) {}
+try { db.exec('ALTER TABLE users ADD COLUMN ai_active INTEGER DEFAULT 1'); } catch (e) {}
 
 const dbRepo = {
   getUser: (username) => {
@@ -96,7 +119,10 @@ const dbRepo = {
     const cleanUser = username.trim().toLowerCase();
     const cleanPhone = phone.replace(/[^0-9]/g, '');
     const insertUser = db.transaction(() => {
-      db.prepare('INSERT INTO users (username, phone, max_slots) VALUES (?, ?, ?)').run(cleanUser, cleanPhone, max_slots);
+      db.prepare(`
+        INSERT INTO users (username, phone, max_slots, mod_diffusion, mod_ai_sales, mod_group_admin, ai_active) 
+        VALUES (?, ?, ?, 1, 1, 1, 1)
+      `).run(cleanUser, cleanPhone, max_slots);
       db.prepare('INSERT INTO metrics (username) VALUES (?)').run(cleanUser);
     });
     insertUser();
@@ -104,6 +130,20 @@ const dbRepo = {
   },
   updateUserStatus: (username, status) => {
     return db.prepare('UPDATE users SET status = ? WHERE username = ?').run(status, username);
+  },
+  updateUserModules: (username, { mod_diffusion, mod_ai_sales, mod_group_admin }) => {
+    return db.prepare(`
+      UPDATE users 
+      SET mod_diffusion = ?, mod_ai_sales = ?, mod_group_admin = ? 
+      WHERE username = ?
+    `).run(mod_diffusion ? 1 : 0, mod_ai_sales ? 1 : 0, mod_group_admin ? 1 : 0, username);
+  },
+  setAIActive: (username, active) => {
+    return db.prepare('UPDATE users SET ai_active = ? WHERE username = ?').run(active ? 1 : 0, username);
+  },
+  isAIActive: (username) => {
+    const u = dbRepo.getUser(username);
+    return u ? (u.ai_active === 1 && u.mod_ai_sales === 1) : false;
   },
   deleteUser: (username) => {
     return db.prepare('DELETE FROM users WHERE username = ?').run(username);
@@ -208,6 +248,7 @@ const dbRepo = {
       JOIN users u ON s.username = u.username
       WHERE s.active = 1 
         AND u.status = 'active'
+        AND u.mod_diffusion = 1
         AND s.next_run_at IS NOT NULL 
         AND s.next_run_at <= CURRENT_TIMESTAMP
     `).all();
@@ -224,6 +265,37 @@ const dbRepo = {
   },
   getGroupCache: (username) => {
     return db.prepare('SELECT group_index, jid, name FROM group_cache WHERE username = ? ORDER BY group_index ASC').all(username);
+  },
+  setCatalogItem: (username, type, itemNumber, content) => {
+    return db.prepare(`
+      INSERT INTO catalog (username, type, item_number, content)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(username, type, item_number) DO UPDATE SET content = excluded.content
+    `).run(username, type, itemNumber, content);
+  },
+  getCatalog: (username) => {
+    return db.prepare('SELECT * FROM catalog WHERE username = ? ORDER BY type ASC, item_number ASC').all(username);
+  },
+  deleteCatalogItem: (username, type, itemNumber) => {
+    return db.prepare('DELETE FROM catalog WHERE username = ? AND type = ? AND item_number = ?').run(username, type, itemNumber);
+  },
+  clearCatalog: (username) => {
+    return db.prepare('DELETE FROM catalog WHERE username = ?').run(username);
+  },
+  getGroupSettings: (groupJid) => {
+    return db.prepare('SELECT * FROM group_settings WHERE group_jid = ?').get(groupJid);
+  },
+  setGroupSetting: (groupJid, username, key, value) => {
+    const existing = db.prepare('SELECT * FROM group_settings WHERE group_jid = ?').get(groupJid);
+    if (!existing) {
+      db.prepare(`
+        INSERT INTO group_settings (group_jid, username, ${key})
+        VALUES (?, ?, ?)
+      `).run(groupJid, username, value);
+    } else {
+      db.prepare(`UPDATE group_settings SET ${key} = ? WHERE group_jid = ?`).run(value, groupJid);
+    }
+    return dbRepo.getGroupSettings(groupJid);
   }
 };
 

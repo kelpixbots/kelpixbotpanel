@@ -32,14 +32,14 @@ function getNextIntervalRun(intervalMinutes) {
 function parseAndValidateFixedHours(hoursStr) {
   const rawParts = hoursStr.split(',').map(s => s.trim());
   if (rawParts.length === 0 || rawParts.length > 6) {
-    return { valid: false, error: 'Máximo 6 horarios fijos al día permitidos.' };
+    return { valid: false, error: 'Máximo 6 horarios fijos al día permitidos.', suggestion: 'Reduce los horarios a 6 o menos (ej: .horaslot 1 09:00,15:00,21:00).' };
   }
 
   const timesInMinutes = [];
   for (const part of rawParts) {
     const m = part.match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
     if (!m) {
-      return { valid: false, error: `Formato inválido en "${part}". Usa formato 24 horas HH:MM (ej. 08:30,14:00).` };
+      return { valid: false, error: `Formato inválido en "${part}".`, suggestion: 'Usa formato de 24 horas HH:MM separado por comas (ejemplo: .horaslot 1 08:30,14:00,20:00).' };
     }
     const mins = (parseInt(m[1], 10) * 60) + parseInt(m[2], 10);
     timesInMinutes.push(mins);
@@ -49,14 +49,14 @@ function parseAndValidateFixedHours(hoursStr) {
 
   for (let i = 0; i < timesInMinutes.length - 1; i++) {
     if ((timesInMinutes[i + 1] - timesInMinutes[i]) < 240) {
-      return { valid: false, error: '⚠️ Regla Anti-Ban: Debe haber al menos 4 horas de diferencia entre cada horario programado.' };
+      return { valid: false, error: 'Debe haber al menos 4 horas de diferencia entre cada horario.', suggestion: 'Asegúrate de separar cada hora por 4 horas o más (ej: 09:00,15:00,21:00).' };
     }
   }
 
   if (timesInMinutes.length > 1) {
     const circularDiff = (1440 - timesInMinutes[timesInMinutes.length - 1]) + timesInMinutes[0];
     if (circularDiff < 240) {
-      return { valid: false, error: '⚠️ Regla Anti-Ban: La diferencia entre el último horario y el primero del día siguiente debe ser mínimo 4 horas.' };
+      return { valid: false, error: 'La diferencia entre la última hora del día y la primera del día siguiente debe ser mínimo 4 horas.', suggestion: 'Ajusta la última hora para dejar 4 horas libres hasta la primera de la mañana.' };
     }
   }
 
@@ -148,16 +148,20 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
   const { username } = sessionData;
   const remoteJid = msg.key.remoteJid;
   const user = db.getUser(username);
-  if (!user) return;
+  if (!user) return { success: false, reason: 'Usuario no autenticado.' };
 
   const parts = text.trim().split(/\s+/);
   const cmd = parts[0].toLowerCase();
   const slotArg = parseInt(parts[1], 10);
 
-  // 1. .setslot <slot> [texto] (COMANDO TODO-EN-UNO: FOTO Y/O TEXTO)
+  // 1. .setslot <slot> [texto]
   if (cmd === '.setslot' || cmd === '.settexto' || cmd === '.setimagen') {
     if (isNaN(slotArg) || slotArg < 1 || slotArg > user.max_slots) {
-      return await sock.sendMessage(remoteJid, { text: `❌ Número de slot inválido. Elige del 1 al ${user.max_slots}.` }, { quoted: msg });
+      return {
+        success: false,
+        reason: `El número de slot "${parts[1] || ''}" no es válido.`,
+        suggestion: `Elige un número del 1 al ${user.max_slots}.\nEjemplo: *.setslot 1 Tu anuncio aquí*`
+      };
     }
 
     let imageMsg = msg.message?.imageMessage;
@@ -170,11 +174,14 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
       targetMessageObj = { message: { imageMessage: quotedMsg } };
     }
 
-    const messageText = parts.slice(2).join(' ').trim();
+    let explicitText = parts.slice(2).join(' ').trim();
+    let quotedCaption = quotedMsg?.caption ? quotedMsg.caption.trim() : '';
+    let directCaption = (imageMsg && imageMsg.caption) ? imageMsg.caption.replace(/^\.set[a-zA-Z0-9]+\s+\d+\s*/i, '').trim() : '';
+
+    let finalText = explicitText || quotedCaption || directCaption || '';
     let savedImage = false;
     let sizeKB = 0;
 
-    // Procesar imagen si existe
     if (targetMessageObj) {
       try {
         const buffer = await downloadMediaMessage(
@@ -211,66 +218,79 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
       }
     }
 
-    // Procesar texto si fue proporcionado
-    if (messageText) {
-      db.setSlotText(username, slotArg, messageText);
+    if (finalText) {
+      db.setSlotText(username, slotArg, finalText);
     }
 
-    // Respuesta personalizada según lo que se configuró
-    if (savedImage && messageText) {
-      return await sock.sendMessage(remoteJid, {
-        text: `✅ *Slot ${slotArg} configurado al 100%*\n\n📝 *Texto:* "${messageText}"\n🖼️ *Imagen:* Optimizada a ${sizeKB} KB`
+    const currentSlot = db.getSlot(username, slotArg);
+    const hasImageNow = currentSlot && currentSlot.image_path && fs.existsSync(currentSlot.image_path);
+    const hasTextNow = currentSlot && currentSlot.text;
+
+    if (savedImage && finalText) {
+      await sock.sendMessage(remoteJid, {
+        text: `✅ *Slot ${slotArg} configurado al 100% (Foto + Texto)*\n\n📝 *Texto:* "${finalText}"\n🖼️ *Imagen:* Optimizada a ${sizeKB} KB (< 200 KB seguro)`
       }, { quoted: msg });
+      return { success: true };
     } else if (savedImage) {
-      return await sock.sendMessage(remoteJid, {
-        text: `✅ *Imagen asignada al Slot ${slotArg}*\n📦 Peso optimizado: *${sizeKB} KB* (< 200 KB seguro)`
-      }, { quoted: msg });
-    } else if (messageText) {
-      return await sock.sendMessage(remoteJid, {
-        text: `✅ *Texto guardado en Slot ${slotArg}*\n\n"${messageText}"`
-      }, { quoted: msg });
+      if (hasTextNow) {
+        await sock.sendMessage(remoteJid, {
+          text: `✅ *Imagen actualizada en Slot ${slotArg} (${sizeKB} KB)*\n📝 Conservando texto anterior: "${currentSlot.text}"`
+        }, { quoted: msg });
+      } else {
+        await sock.sendMessage(remoteJid, {
+          text: `✅ *Imagen asignada al Slot ${slotArg} (${sizeKB} KB)*\n💡 _Tip: Para agregarle texto escribe: .setslot ${slotArg} Tu texto..._`
+        }, { quoted: msg });
+      }
+      return { success: true };
+    } else if (finalText) {
+      if (hasImageNow) {
+        await sock.sendMessage(remoteJid, {
+          text: `✅ *Texto actualizado en Slot ${slotArg}:*\n"${finalText}"\n🖼️ _(Conservando foto guardada previamente)_`
+        }, { quoted: msg });
+      } else {
+        await sock.sendMessage(remoteJid, {
+          text: `✅ *Texto guardado en Slot ${slotArg}:*\n"${finalText}"`
+        }, { quoted: msg });
+      }
+      return { success: true };
     } else {
-      return await sock.sendMessage(remoteJid, {
-        text: `❌ Para configurar el Slot ${slotArg}:\n• Envía una foto con el texto: *.setslot ${slotArg} Tu anuncio*\n• O envía solo texto: *.setslot ${slotArg} Tu anuncio*`
-      }, { quoted: msg });
+      return {
+        success: false,
+        reason: 'No especificaste ningún texto ni enviaste foto para este slot.',
+        suggestion: `• Envía una foto con el pie: *.setslot ${slotArg} Tu anuncio*\n• O responde a una foto con: *.setslot ${slotArg}*\n• O escribe solo texto: *.setslot ${slotArg} Tu anuncio*`
+      };
     }
   }
 
-  // 2. .vertexto <slot> / .verslot <slot>
-  if (cmd === '.vertexto' || cmd === '.verslot') {
-    if (isNaN(slotArg)) return;
+  // 2. .verslot / .vertexto
+  if (cmd === '.verslot' || cmd === '.vertexto') {
+    if (isNaN(slotArg)) {
+      return { success: false, reason: 'No indicaste el número de slot.', suggestion: 'Usa: *.verslot 1* (o el número que quieras consultar).' };
+    }
     const slot = db.getSlot(username, slotArg);
     if (!slot || (!slot.text && !slot.image_path)) {
-      return await sock.sendMessage(remoteJid, { text: `ℹ️ El Slot ${slotArg} está completamente vacío.` }, { quoted: msg });
+      return { success: false, reason: `El Slot ${slotArg} está completamente vacío.`, suggestion: `Configúralo primero enviando: *.setslot ${slotArg} Tu texto publicitario*` };
     }
 
     let txt = `📋 *CONTENIDO DEL SLOT ${slotArg}*\n\n`;
     txt += `📝 *Texto:* ${slot.text || '_Sin texto asignado_'}\n`;
     txt += `🖼️ *Imagen:* ${slot.image_path && fs.existsSync(slot.image_path) ? 'Sí adjunta (' + Math.round(fs.statSync(slot.image_path).size / 1024) + ' KB)' : 'Ninguna'}\n`;
     txt += `⏱️ *Programación:* ${slot.schedule_type === 'fixed' ? 'Fija [' + slot.fixed_hours + ']' : 'Cada ' + slot.interval_minutes + 'm'}\n`;
-    txt += `🟢 *Estado:* ${slot.active === 1 ? 'Activo' : 'Detenido'}`;
+    txt += `🟢 *Estado:* ${slot.active === 1 ? 'Activo 🚀' : 'Detenido ⏸️'}`;
 
-    return await sock.sendMessage(remoteJid, { text: txt }, { quoted: msg });
+    await sock.sendMessage(remoteJid, { text: txt }, { quoted: msg });
+    return { success: true };
   }
 
-  // 3. Borrar contenido
-  if (cmd === '.borrartexto') {
-    if (isNaN(slotArg)) return;
-    db.clearSlotText(username, slotArg);
-    return await sock.sendMessage(remoteJid, { text: `🗑️ Texto del Slot ${slotArg} eliminado.` }, { quoted: msg });
-  }
-
-  if (cmd === '.borrarimagen') {
-    if (isNaN(slotArg)) return;
-    db.clearSlotImage(username, slotArg);
-    return await sock.sendMessage(remoteJid, { text: `🗑️ Imagen del Slot ${slotArg} eliminada.` }, { quoted: msg });
-  }
-
-  if (cmd === '.borrarslot') {
-    if (isNaN(slotArg)) return;
+  // 3. .borrarslot
+  if (cmd === '.borrarslot' || cmd === '.borrartexto' || cmd === '.borrarimagen') {
+    if (isNaN(slotArg)) {
+      return { success: false, reason: 'No indicaste el slot a borrar.', suggestion: 'Ejemplo: *.borrarslot 1*' };
+    }
     db.clearSlotText(username, slotArg);
     db.clearSlotImage(username, slotArg);
-    return await sock.sendMessage(remoteJid, { text: `🗑️ Slot ${slotArg} reiniciado por completo (texto e imagen borrados).` }, { quoted: msg });
+    await sock.sendMessage(remoteJid, { text: `🗑️ Slot ${slotArg} vaciado por completo.` }, { quoted: msg });
+    return { success: true };
   }
 
   // 4. .listagrupos
@@ -284,7 +304,7 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
       }));
 
       if (groupsList.length === 0) {
-        return await sock.sendMessage(remoteJid, { text: `⚠️ Tu WhatsApp no pertenece a ningún grupo actualmente.` }, { quoted: msg });
+        return { success: false, reason: 'Tu cuenta de WhatsApp no pertenece a ningún grupo.', suggestion: 'Únete o crea un grupo en tu WhatsApp y vuelve a intentar.' };
       }
 
       db.saveGroupCache(username, groupsList);
@@ -298,46 +318,56 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
       msgList += `› *.grupospam 1 todos*\n`;
       msgList += `› *.grupospam 1 1,3,5-8*`;
 
-      return await sock.sendMessage(remoteJid, { text: msgList }, { quoted: msg });
+      await sock.sendMessage(remoteJid, { text: msgList }, { quoted: msg });
+      return { success: true };
     } catch (e) {
-      return await sock.sendMessage(remoteJid, { text: `❌ Error obteniendo grupos: ${e.message}` }, { quoted: msg });
+      return { success: false, reason: `Error consultando grupos: ${e.message}`, suggestion: 'Reintenta en unos momentos.' };
     }
   }
 
-  // 5. .grupospam <slot>
+  // 5. .grupospam / .gruposlot
   if (cmd === '.grupospam' || cmd === '.gruposlot') {
     if (isNaN(slotArg) || !parts[2]) {
-      return await sock.sendMessage(remoteJid, {
-        text: `❌ Formato: *.grupospam ${slotArg || 1} todos* o *.grupospam ${slotArg || 1} 1,3,5-10*`
-      }, { quoted: msg });
+      return {
+        success: false,
+        reason: 'Faltan parámetros en el comando.',
+        suggestion: `Usa: *.grupospam ${slotArg || 1} todos* para todos los grupos.\nO usa: *.grupospam ${slotArg || 1} 1,3,5-10* para números específicos.`
+      };
     }
 
     const cached = db.getGroupCache(username);
     if (cached.length === 0) {
-      return await sock.sendMessage(remoteJid, {
-        text: `⚠️ Primero debes sincronizar tus grupos con: *.listagrupos*`
-      }, { quoted: msg });
+      return {
+        success: false,
+        reason: 'Aún no has sincronizado la lista de grupos.',
+        suggestion: 'Escribe primero *.listagrupos* para que el bot detecte tus grupos y números.'
+      };
     }
 
     const targets = parseGroupSelection(parts[2], cached);
     if (!targets) {
-      return await sock.sendMessage(remoteJid, {
-        text: `❌ Selección inválida. Revisa los números de grupo usando *.listagrupos*`
-      }, { quoted: msg });
+      return {
+        success: false,
+        reason: `La selección de grupos "${parts[2]}" no es válida.`,
+        suggestion: 'Revisa los números disponibles usando *.listagrupos* y vuelve a intentar.'
+      };
     }
 
     db.setSlotTargetGroups(username, slotArg, JSON.stringify(targets));
-    return await sock.sendMessage(remoteJid, {
+    await sock.sendMessage(remoteJid, {
       text: `✅ *Slot ${slotArg} configurado con ${targets.length} grupos destino.*`
     }, { quoted: msg });
+    return { success: true };
   }
 
-  // 6. .vergrupos <slot>
+  // 6. .vergrupos
   if (cmd === '.vergrupos') {
-    if (isNaN(slotArg)) return;
+    if (isNaN(slotArg)) {
+      return { success: false, reason: 'Indica el número de slot.', suggestion: 'Ejemplo: *.vergrupos 1*' };
+    }
     const slot = db.getSlot(username, slotArg);
     if (!slot || !slot.target_groups) {
-      return await sock.sendMessage(remoteJid, { text: `ℹ️ El Slot ${slotArg} no tiene grupos asignados.` }, { quoted: msg });
+      return { success: false, reason: `El Slot ${slotArg} no tiene grupos asignados.`, suggestion: `Asígnalos escribiendo: *.grupospam ${slotArg} todos*` };
     }
 
     const groups = JSON.parse(slot.target_groups || '[]');
@@ -346,61 +376,78 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
       txt += `• ${i + 1}. ${g.name}\n`;
     });
     if (groups.length > 30) txt += `_... y ${groups.length - 30} grupos más._`;
-    return await sock.sendMessage(remoteJid, { text: txt }, { quoted: msg });
+    await sock.sendMessage(remoteJid, { text: txt }, { quoted: msg });
+    return { success: true };
   }
 
-  // 7. .tiempospam <slot> <tiempo> (4h a 24h)
+  // 7. .tiemposlot / .tiempospam
   if (cmd === '.tiempospam' || cmd === '.tiemposlot') {
     if (isNaN(slotArg) || !parts[2]) {
-      return await sock.sendMessage(remoteJid, {
-        text: `❌ Formato: *.tiempospam <slot> <tiempo>*\nEjemplos: *.tiempospam 1 4h* o *.tiempospam 1 6h30m*`
-      }, { quoted: msg });
+      return {
+        success: false,
+        reason: 'Falta especificar el intervalo de tiempo.',
+        suggestion: `Ejemplos válidos:\n• *.tiemposlot 1 4h* (cada 4 horas)\n• *.tiemposlot 1 6h30m* (cada 6h y media)\n• *.tiemposlot 1 12h*`
+      };
     }
 
     const minutes = parseIntervalToMinutes(parts[2]);
     if (!minutes) {
-      return await sock.sendMessage(remoteJid, {
-        text: `❌ Formato no reconocido. Usa: 4h, 4h30m, 6h, 12h, 24h.`
-      }, { quoted: msg });
+      return {
+        success: false,
+        reason: `El formato de tiempo "${parts[2]}" no se reconoce.`,
+        suggestion: 'Usa formatos como: 4h, 4h30m, 6h, 12h, 24h.'
+      };
     }
 
     if (minutes < 240 || minutes > 1440) {
-      return await sock.sendMessage(remoteJid, {
-        text: `🛡️ *LÍMITE DE SEGURIDAD ANTI-BAN OBLIGATORIO*\n\nPor protección estricta de tu línea telefónica:\n• Mínimo permitido: *4 horas (4h)*\n• Máximo permitido: *24 horas (24h)*\n\n_No es posible configurar tiempos menores para evitar el bloqueo automático por spam._`
-      }, { quoted: msg });
+      return {
+        success: false,
+        reason: '⚠️ LÍMITE ANTI-BAN: WhatsApp bloquea cuentas con envíos muy frecuentes.',
+        suggestion: `Configura un intervalo de mínimo *4h* y máximo *24h*.\nEjemplo seguro: *.tiemposlot ${slotArg} 4h*`
+      };
     }
 
     db.setSlotInterval(username, slotArg, minutes);
-    return await sock.sendMessage(remoteJid, {
-      text: `✅ *Intervalo del Slot ${slotArg} fijado cada ${parts[2]}*\n🎲 Se aplicará un jitter aleatorio de ±3 a 7 minutos en cada ciclo.`
+    await sock.sendMessage(remoteJid, {
+      text: `✅ *Intervalo del Slot ${slotArg} fijado cada ${parts[2]}*\n🎲 Se aplicará jitter aleatorio de ±3 a 7 minutos en cada ciclo.`
     }, { quoted: msg });
+    return { success: true };
   }
 
-  // 8. .horaspam <slot> <horas>
+  // 8. .horaslot / .horaspam
   if (cmd === '.horaspam' || cmd === '.horaslot') {
     if (isNaN(slotArg) || !parts[2]) {
-      return await sock.sendMessage(remoteJid, {
-        text: `❌ Formato: *.horaspam <slot> <HH:MM,HH:MM,...>*\nEjemplo: *.horaspam 1 09:00,15:00,21:00*`
-      }, { quoted: msg });
+      return {
+        success: false,
+        reason: 'Falta especificar las horas fijas.',
+        suggestion: 'Usa formato HH:MM (24 horas) separadas por coma.\nEjemplo: *.horaslot 1 09:00,15:00,21:00*'
+      };
     }
 
     const validation = parseAndValidateFixedHours(parts[2]);
     if (!validation.valid) {
-      return await sock.sendMessage(remoteJid, { text: validation.error }, { quoted: msg });
+      return { success: false, reason: validation.error, suggestion: validation.suggestion };
     }
 
     db.setSlotFixedHours(username, slotArg, validation.cleanString);
-    return await sock.sendMessage(remoteJid, {
+    await sock.sendMessage(remoteJid, {
       text: `✅ *Horas fijas del Slot ${slotArg} configuradas en:* ${validation.cleanString} (Hora CDMX)\n🛡️ Cumple separación mínima de 4 horas.`
     }, { quoted: msg });
+    return { success: true };
   }
 
-  // 9. .probarspam <slot> / .probarslot <slot>
-  if (cmd === '.probarspam' || cmd === '.probarslot') {
-    if (isNaN(slotArg)) return;
+  // 9. .probar / .probarslot / .probarspam
+  if (cmd === '.probarslot' || cmd === '.probar' || cmd === '.probarspam') {
+    if (isNaN(slotArg)) {
+      return { success: false, reason: 'Falta indicar el número de slot a probar.', suggestion: 'Ejemplo: *.probar 1*' };
+    }
     const slot = db.getSlot(username, slotArg);
     if (!slot || (!slot.text && !slot.image_path)) {
-      return await sock.sendMessage(remoteJid, { text: `❌ El Slot ${slotArg} no tiene texto ni imagen configurados.` }, { quoted: msg });
+      return {
+        success: false,
+        reason: `El Slot ${slotArg} no tiene texto ni foto configurados.`,
+        suggestion: `Configúralo primero enviando:\n*.setslot ${slotArg} Tu anuncio aquí*`
+      };
     }
 
     await sock.sendMessage(remoteJid, { text: `📢 *[VISTA PREVIA DEL SLOT ${slotArg}]*` });
@@ -414,20 +461,30 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
       await sock.sendMessage(remoteJid, { text: slot.text });
     }
 
-    return;
+    return { success: true };
   }
 
-  // 10. .iniciarspam <slot> / .iniciarslot <slot>
-  if (cmd === '.iniciarspam' || cmd === '.iniciarslot') {
-    if (isNaN(slotArg)) return;
+  // 10. .iniciar / .iniciarslot / .iniciarspam
+  if (cmd === '.iniciar' || cmd === '.iniciarslot' || cmd === '.iniciarspam') {
+    if (isNaN(slotArg)) {
+      return { success: false, reason: 'Falta indicar el slot que deseas activar.', suggestion: 'Ejemplo: *.iniciar 1*' };
+    }
     const slot = db.getSlot(username, slotArg);
     if (!slot || (!slot.text && !slot.image_path)) {
-      return await sock.sendMessage(remoteJid, { text: `❌ Configura primero el anuncio con *.setslot ${slotArg} <texto y/o foto>* antes de iniciar.` }, { quoted: msg });
+      return {
+        success: false,
+        reason: `El Slot ${slotArg} está vacío.`,
+        suggestion: `Debes configurarle un texto o foto antes de encenderlo:\n*.setslot ${slotArg} Tu mensaje publicitario*`
+      };
     }
 
     const targetGroups = JSON.parse(slot.target_groups || '[]');
     if (targetGroups.length === 0) {
-      return await sock.sendMessage(remoteJid, { text: `❌ Debes asignar al menos 1 grupo destino usando *.grupospam ${slotArg}*` }, { quoted: msg });
+      return {
+        success: false,
+        reason: `El Slot ${slotArg} no tiene ningún grupo asignado.`,
+        suggestion: `Asigna tus grupos primero escribiendo:\n*.grupospam ${slotArg} todos*`
+      };
     }
 
     let nextRun = null;
@@ -438,17 +495,28 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
     }
 
     db.setSlotActive(username, slotArg, true, nextRun);
-    return await sock.sendMessage(remoteJid, {
-      text: `🚀 *Slot ${slotArg} ACTIVADO con éxito*\n\n🎯 Grupos destino: *${targetGroups.length}*\n⏱️ Próximo lanzamiento programado: *${nextRun}* (con jitter aleatorio)\n🛡️ Pausa entre grupos: *15 a 30 segundos*`
+    await sock.sendMessage(remoteJid, {
+      text: `🚀 *Slot ${slotArg} ACTIVADO con éxito*\n\n🎯 Grupos destino: *${targetGroups.length}*\n⏱️ Próximo lanzamiento programado: *${nextRun}* (con jitter aleatorio)\n🛡️ Pausa entre grupos: *15 a 30 segundos*\n📩 _Recibirás la tarjeta de 'Ronda Completa' en este chat al terminar cada difusión._`
     }, { quoted: msg });
+    return { success: true };
   }
 
-  // 11. .detenerspam <slot> / .detenerslot <slot>
-  if (cmd === '.detenerspam' || cmd === '.detenerslot') {
-    if (isNaN(slotArg)) return;
+  // 11. .detener / .detenerslot / .detenerspam
+  if (cmd === '.detener' || cmd === '.detenerslot' || cmd === '.detenerspam') {
+    if (isNaN(slotArg)) {
+      return { success: false, reason: 'Falta indicar el slot que deseas pausar.', suggestion: 'Ejemplo: *.detener 1*' };
+    }
     db.setSlotActive(username, slotArg, false, null);
-    return await sock.sendMessage(remoteJid, { text: `⏸️ *Slot ${slotArg} DETENIDO.* Se han pausado los envíos automáticos.` }, { quoted: msg });
+    await sock.sendMessage(remoteJid, { text: `⏸️ *Slot ${slotArg} DETENIDO.* Se han pausado los envíos automáticos.` }, { quoted: msg });
+    return { success: true };
   }
+
+  // Si no coincide con ningún comando de broadcast
+  return {
+    success: false,
+    reason: `El comando "${cmd}" no existe.`,
+    suggestion: `• Escribe *.menu* para ver el listado de comandos válidos.\n• Escribe *.guia* para ver los 4 pasos para publicar un anuncio.`
+  };
 }
 
 module.exports = {

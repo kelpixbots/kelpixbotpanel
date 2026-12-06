@@ -1,4 +1,3 @@
-cat << 'EOF' > src/botManager.js
 const {
   default: makeWASocket,
   useMultiFileAuthState,
@@ -12,6 +11,49 @@ const qrcode = require('qrcode');
 const os = require('os');
 const db = require('./database');
 const { handleCommand, formatUptime } = require('./commands/baseCommands');
+const { handleGroupCommand, isSenderAdmin, isBotAdmin } = require('./commands/groupCommands');
+const aiService = require('./services/aiService');
+
+const lastAIReplyMap = new Map();
+
+function normalizePhone(p) {
+  let clean = (p || '').replace(/[^0-9]/g, '');
+  if (clean.startsWith('521') && clean.length === 13) {
+    clean = '52' + clean.slice(3);
+  }
+  return clean;
+}
+
+function unwrapMessage(m) {
+  if (!m) return {};
+  let current = m;
+  while (current) {
+    if (current.deviceSentMessage?.message) {
+      current = current.deviceSentMessage.message;
+    } else if (current.ephemeralMessage?.message) {
+      current = current.ephemeralMessage.message;
+    } else if (current.viewOnceMessage?.message) {
+      current = current.viewOnceMessage.message;
+    } else if (current.viewOnceMessageV2?.message) {
+      current = current.viewOnceMessageV2.message;
+    } else if (current.documentWithCaptionMessage?.message) {
+      current = current.documentWithCaptionMessage.message;
+    } else {
+      break;
+    }
+  }
+  return current || {};
+}
+
+function extractMessageText(msg) {
+  if (!msg || !msg.message) return '';
+  const m = unwrapMessage(msg.message);
+  return m.conversation ||
+    m.extendedTextMessage?.text ||
+    m.imageMessage?.caption ||
+    m.videoMessage?.caption ||
+    '';
+}
 
 class BotManager {
   constructor() {
@@ -73,6 +115,9 @@ class BotManager {
       total_failed: metrics.total_failed,
       active_slots: activeSlots,
       max_slots: user.max_slots,
+      mod_diffusion: user.mod_diffusion,
+      mod_ai_sales: user.mod_ai_sales,
+      mod_group_admin: user.mod_group_admin,
       ram_used_mb: ramUsedMB,
       ram_total_gb: ramTotalGB,
       active_bots: this.getConnectedSessionsCount()
@@ -184,8 +229,8 @@ class BotManager {
         this.emitToUser(username, 'connection_status', { status: 'disconnected' });
 
         if (isLoggedOut) {
-          console.log(`[Baileys] Sesión cerrada permanentemente: ${username}`);
-          db.updateLastError(username, 'Sesión cerrada por el usuario o caducada (LoggedOut)');
+          console.log(`[Baileys] Sesión cerrada (LoggedOut): ${username}`);
+          db.updateLastError(username, 'Sesión cerrada (LoggedOut)');
           this.cleanupSessionFolder(username);
           this.sessions.delete(username);
         } else {
@@ -206,49 +251,139 @@ class BotManager {
 
     sock.ev.on('creds.update', saveCreds);
 
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    // Evento de Bienvenida en Grupos
+    sock.ev.on('group-participants.update', async ({ id, participants, action }) => {
       try {
-        if (type !== 'notify') return;
-        const msg = messages[0];
-        if (!msg || !msg.message) return;
+        if (action !== 'add') return;
+        const groupSettings = db.getGroupSettings(id);
+        if (!groupSettings || groupSettings.welcome !== 1) return;
 
-        if (msg.message.audioMessage) return;
+        const defaultWelcome = '¡Hola @user! Bienvenido(a) al grupo. Por favor revisa las reglas y los horarios.';
+        const welcomeTemplate = groupSettings.welcome_text || defaultWelcome;
 
-        const isFromMe = msg.key.fromMe;
-        const senderJid = msg.key.participant || msg.key.remoteJid || '';
-        const senderPhone = senderJid.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
-        const authorizedPhone = user.phone.replace(/[^0-9]/g, '');
-
-        const isOwner = isFromMe || (senderPhone === authorizedPhone);
-        if (!isOwner) return;
-
-        const messageContent = msg.message.conversation ||
-          msg.message.extendedTextMessage?.text ||
-          msg.message.imageMessage?.caption ||
-          '';
-
-        if (!messageContent.startsWith('.')) return;
-
-        // Ejecutar comando
-        await handleCommand(sock, msg, messageContent, sessionData, this);
-
-        // Reacción única y limpia al completar con éxito
-        try {
-          await sock.sendMessage(msg.key.remoteJid, {
-            react: { text: '✅', key: msg.key }
-          });
-        } catch (e) {}
-
+        for (const userJid of participants) {
+          const mentionText = `@${userJid.split('@')[0]}`;
+          const finalMsg = welcomeTemplate.replace(/@user/gi, mentionText);
+          await sock.sendMessage(id, { text: finalMsg, mentions: [userJid] });
+        }
       } catch (err) {
-        console.error(`[Command Error Handler] ${username}:`, err.message);
-        try {
-          const msg = messages[0];
-          if (msg && msg.key) {
-            await sock.sendMessage(msg.key.remoteJid, {
-              react: { text: '❌', key: msg.key }
-            });
+        console.error('[Welcome Error]', err.message);
+      }
+    });
+
+    // Escucha universal y triaje de mensajes
+    sock.ev.on('messages.upsert', async ({ messages }) => {
+      try {
+        if (!messages || messages.length === 0) return;
+
+        for (const msg of messages) {
+          if (!msg || !msg.message) continue;
+
+          const unwrapped = unwrapMessage(msg.message);
+          if (unwrapped.audioMessage) continue;
+
+          const remoteJid = msg.key.remoteJid || '';
+          const isGroup = remoteJid.endsWith('@g.us');
+          const isFromMe = Boolean(msg.key.fromMe);
+
+          const senderJid = msg.key.participant || remoteJid;
+          const senderPhone = senderJid.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+          const authorizedPhone = user.phone.replace(/[^0-9]/g, '');
+
+          const isOwner = isFromMe || (normalizePhone(senderPhone) === normalizePhone(authorizedPhone));
+          const messageContent = extractMessageText(msg).trim();
+          if (!messageContent) continue;
+
+          // ================= MUNDO 1: GRUPOS (@g.us) ================= //
+          if (isGroup) {
+            const groupSettings = db.getGroupSettings(remoteJid) || {};
+
+            // 1.1 Filtro Anti-Link de WhatsApp
+            if (groupSettings.antilink === 1 && !isFromMe) {
+              const hasLink = /chat\.whatsapp\.com\/[a-zA-Z0-9]+/i.test(messageContent);
+              if (hasLink) {
+                const isAdmin = await isSenderAdmin(sock, remoteJid, senderJid);
+                if (!isAdmin) {
+                  const botAdmin = await isBotAdmin(sock, remoteJid);
+                  if (botAdmin) {
+                    try {
+                      await sock.sendMessage(remoteJid, { delete: msg.key });
+                      await sock.groupParticipantsUpdate(remoteJid, [senderJid], 'remove');
+                      await sock.sendMessage(remoteJid, {
+                        text: `🛡️ @${senderPhone} fue expulsado automáticamente por enviar enlaces de WhatsApp prohibidos.`,
+                        mentions: [senderJid]
+                      });
+                    } catch (e) {}
+                  }
+                  continue;
+                }
+              }
+            }
+
+            // 1.2 Comandos dentro del grupo
+            if (messageContent.startsWith('.')) {
+              console.log(`👥 [Comando Grupo] ${remoteJid} | De: ${senderPhone} | Texto: "${messageContent}"`);
+              await handleGroupCommand(sock, msg, messageContent, remoteJid, senderJid, user, isOwner);
+            }
+            continue;
           }
-        } catch (e) {}
+
+          // ================= MUNDO 2: CHATS PRIVADOS ================= //
+
+          // 2.1 Dueño del Bot ejecutando Comandos
+          if (messageContent.startsWith('.')) {
+            console.log(`📩 [Comando Privado] ${username} | De: ${senderPhone || 'Tú (Web/PC)'} | Texto: "${messageContent}"`);
+
+            if (!isOwner) {
+              console.log(`⚠️ Comando ignorado: ${senderPhone} no es el dueño.`);
+              continue;
+            }
+
+            const result = await handleCommand(sock, msg, messageContent, sessionData, this);
+
+            if (!result || !result.success) {
+              try {
+                await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
+              } catch (e) {}
+
+              const errorReason = result?.reason || `El comando "${messageContent.split(' ')[0]}" no existe en el sistema.`;
+              const errorSolution = result?.suggestion || `• Escribe *.menu* para abrir el panel principal.\n• Escribe *.guia* para ver el paso a paso.\n• Para configurar un anuncio usa: *.setslot 1 <texto o foto>*\n• Para activarlo usa: *.iniciar 1*\n• Para probarlo usa: *.probarslot 1*`;
+
+              const helpResponse = `❌ *COMANDO NO VÁLIDO*\n\n⚠️ *Razón:* ${errorReason}\n\n💡 *Cómo solucionarlo:*\n${errorSolution}`;
+              await sock.sendMessage(remoteJid, { text: helpResponse }, { quoted: msg });
+            } else {
+              try {
+                await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
+              } catch (e) {}
+            }
+            continue;
+          }
+
+          // 2.2 Clientes externos en Privado: Vendedor con IA (Gemini 2.5 Flash)
+          if (!isOwner && !isFromMe) {
+            const aiEnabled = db.isAIActive(username);
+            if (!aiEnabled) continue;
+
+            const lastTime = lastAIReplyMap.get(remoteJid) || 0;
+            if (Date.now() - lastTime < 3000) continue;
+            lastAIReplyMap.set(remoteJid, Date.now());
+
+            console.log(`🤖 [Cliente Privado] Mensaje de +${senderPhone}: "${messageContent}"`);
+
+            try {
+              await sock.sendPresenceUpdate('composing', remoteJid);
+              const aiReply = await aiService.generateSalesResponse(username, messageContent);
+              if (aiReply) {
+                await sock.sendMessage(remoteJid, { text: aiReply });
+                console.log(`🤖 [IA Gemini] Respondido con éxito a +${senderPhone}`);
+              }
+            } catch (err) {
+              console.error('[AI Reply Error]', err.message);
+            }
+          }
+        }
+      } catch (err) {
+        console.error(`[Messages Upsert Error] ${username}:`, err.message);
       }
     });
 
@@ -298,4 +433,3 @@ class BotManager {
 }
 
 module.exports = new BotManager();
-EOF

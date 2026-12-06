@@ -31,7 +31,7 @@ function formatUptime(uptimeMs) {
 async function handleCommand(sock, msg, text, sessionData, botManager) {
   const { username, phone } = sessionData;
   const user = db.getUser(username);
-  if (!user) return;
+  if (!user) return { success: false, reason: 'Usuario no encontrado en base de datos.' };
 
   const cleanText = text.trim();
   const lower = cleanText.toLowerCase();
@@ -101,34 +101,28 @@ ${slotsSummary}
 › *.menu* este panel`;
 
     await sock.sendMessage(remoteJid, { text: menuMsg }, { quoted: msg });
-    return;
+    return { success: true };
   }
 
   if (lower === '.menu anuncios') {
     const textHelp = `┏━━━━━━━━━━━━━━━━━━━━━┓
 ┃  📢 *CONFIGURACIÓN ANUNCIOS* 📢
 ┗━━━━━━━━━━━━━━━━━━━━━┛
-Maneja tus textos e imágenes por slot:
+Maneja tus anuncios de forma todo-en-uno:
 
-› *.settexto <slot> <mensaje>*
-  Configura el mensaje de difusión.
+› *.setslot <slot> <mensaje>*
+  Guarda texto solo, o envía una foto con este pie para guardar foto + texto juntos.
 
-› *.setimagen <slot>*
-  Envía este comando con o respondiendo a una foto.
+› *.verslot <slot>*
+  Revisa el contenido actual (foto y texto).
 
-› *.vertexto <slot>*
-  Revisa el contenido actual del slot.
+› *.borrarslot <slot>*
+  Limpia y vacía el slot por completo.
 
-› *.borrartexto <slot>*
-  Limpia el mensaje del slot.
-
-› *.borrarimagen <slot>*
-  Elimina la foto del slot.
-
-› *.probarspam <slot>*
-  Envía una prueba real únicamente a tu chat.`;
+› *.probar <slot>*  _(o .probarslot)_
+  Envía una prueba real a tu chat privado.`;
     await sock.sendMessage(remoteJid, { text: textHelp }, { quoted: msg });
-    return;
+    return { success: true };
   }
 
   if (lower === '.menu motor') {
@@ -137,23 +131,23 @@ Maneja tus textos e imágenes por slot:
 ┗━━━━━━━━━━━━━━━━━━━━━┛
 Límites obligatorios anti-ban:
 
-› *.tiempospam <slot> <tiempo>*
+› *.tiemposlot <slot> <tiempo>*
   Intervalo continuo.
   ⚠️ Mínimo 4 horas (4h), máximo 24 horas (24h).
   Ejemplos válidos: 4h, 4h30m, 6h, 12h, 24h.
 
-› *.horaspam <slot> <horas>*
+› *.horaslot <slot> <horas>*
   Horas fijas formato HH:MM (CDMX).
   ⚠️ Mínimo 4h de diferencia entre cada hora. Máximo 6 al día.
   Ejemplo: 08:00,14:00,20:00
 
-› *.iniciarspam <slot>*
-  Activa la programación del slot.
+› *.iniciar <slot>*
+  Activa los envíos automáticos 24/7.
 
-› *.detenerspam <slot>*
+› *.detener <slot>*
   Pausa los envíos del slot.`;
     await sock.sendMessage(remoteJid, { text: textMotor }, { quoted: msg });
-    return;
+    return { success: true };
   }
 
   if (lower === '.menu grupos') {
@@ -174,7 +168,7 @@ Elige dónde se difundirán tus slots:
 › *.vergrupos <slot>*
   Muestra qué grupos están asignados a este slot.`;
     await sock.sendMessage(remoteJid, { text: textGrupos }, { quoted: msg });
-    return;
+    return { success: true };
   }
 
   if (lower === '.menu seguridad') {
@@ -187,9 +181,9 @@ El sistema opera bajo los siguientes lineamientos automáticos:
 2. Jitter Aleatorio: Se aplica una variación de ±3 a 7 minutos a cada ejecución.
 3. Pausa entre Grupos: Espera forzada de 15 a 30 segundos por grupo al difundir.
 4. Horas fijas: Requieren un espacio mínimo de 4 horas entre lanzamientos.
-5. Mensajes de audio: Se descartan para evitar saturación de red.`;
+5. Reporte de Ronda: Se envía un resumen detallado a tu chat tras cada ciclo.`;
     await sock.sendMessage(remoteJid, { text: textSeguridad }, { quoted: msg });
-    return;
+    return { success: true };
   }
 
   if (lower === '.estado') {
@@ -208,7 +202,7 @@ El sistema opera bajo los siguientes lineamientos automáticos:
 - *Envíos Fallidos:* ${metrics.total_failed}
 - *Última Conexión:* ${metrics.last_connected_at || 'Activa actualmente'}`;
     await sock.sendMessage(remoteJid, { text: txt }, { quoted: msg });
-    return;
+    return { success: true };
   }
 
   if (lower === '.perfil') {
@@ -219,7 +213,7 @@ El sistema opera bajo los siguientes lineamientos automáticos:
 - *Estatus en Sistema:* ${user.status === 'active' ? '🟢 Activo' : '🔴 Suspendido'}
 - *Fecha de Registro:* ${user.created_at}`;
     await sock.sendMessage(remoteJid, { text: txt }, { quoted: msg });
-    return;
+    return { success: true };
   }
 
   if (lower === '.salud') {
@@ -237,38 +231,34 @@ El sistema opera bajo los siguientes lineamientos automáticos:
 - *Sesiones Activas Globales:* ${botManager.getConnectedSessionsCount()}
 - *Salud de Instancia:* 100% Operativa ✅`;
     await sock.sendMessage(remoteJid, { text: txt }, { quoted: msg });
-    return;
+    return { success: true };
   }
 
   if (lower === '.guia') {
     const guiaTxt = `📖 *GUÍA DE INICIO RÁPIDO*
-Para programar tu primer anuncio sigue estos pasos:
+Para programar tu anuncio en 4 simples pasos:
 
-1️⃣ Escribe el texto de tu anuncio:
-   *.settexto 1 Tu mensaje publicitario aquí*
+1️⃣ Configura tu anuncio (Foto + Texto):
+   Envía una foto con el pie:
+   *.setslot 1 Tu mensaje publicitario aquí*
+   _(O si es solo texto: .setslot 1 Tu mensaje)_
 
-2️⃣ (Opcional) Adjunta una imagen:
-   Envía una foto con el pie: *.setimagen 1* (o respóndela).
+2️⃣ Elige los grupos destino:
+   *.listagrupos*  (para ver los números)
+   *.grupospam 1 1,3,5-8*  (o *.grupospam 1 todos*)
 
-3️⃣ Obtén los números de tus grupos:
-   *.listagrupos*
+3️⃣ Define el horario (Mínimo estricto 4 horas):
+   *.tiemposlot 1 4h*  (o *.horaslot 1 09:00,15:00,21:00*)
 
-4️⃣ Selecciona los grupos destino:
-   *.grupospam 1 1,2,5-8*  (o *.grupospam 1 todos*)
-
-5️⃣ Define el horario (Mínimo estricto 4 horas):
-   *.tiempospam 1 4h*  (o *.horaspam 1 09:00,15:00,21:00*)
-
-6️⃣ Prueba tu anuncio en privado:
-   *.probarspam 1*
-
-7️⃣ Inicia la automatización:
-   *.iniciarspam 1*`;
+4️⃣ Prueba y Activa:
+   *.probar 1*  (prueba privada en este chat)
+   *.iniciar 1* (enciende la difusión automática 24/7)`;
     await sock.sendMessage(remoteJid, { text: guiaTxt }, { quoted: msg });
-    return;
+    return { success: true };
   }
 
-  await handleBroadcastCommand(sock, msg, cleanText, sessionData);
+  // Si no es un comando base, pasarlo a broadcastCommands
+  return await handleBroadcastCommand(sock, msg, cleanText, sessionData);
 }
 
 module.exports = { handleCommand, formatUptime };

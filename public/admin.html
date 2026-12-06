@@ -3,34 +3,38 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Admin Panel - Bot Maestro</title>
+  <title>Admin Panel - Bot Maestro SaaS</title>
   <style>
     :root {
       --bg: #0b0f19;
       --card: #131b2e;
       --border: #23304c;
       --primary: #25d366;
+      --accent: #3b82f6;
       --danger: #ef4444;
       --text: #f8fafc;
       --text-muted: #94a3b8;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
     body { background: var(--bg); color: var(--text); padding: 24px; min-height: 100vh; }
-    .header { max-width: 1100px; margin: 0 auto 24px auto; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 16px; }
-    .container { max-width: 1100px; margin: 0 auto; }
+    .header { max-width: 1200px; margin: 0 auto 24px auto; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 16px; }
+    .container { max-width: 1200px; margin: 0 auto; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 24px; }
     input { background: #070a12; border: 1px solid var(--border); color: #fff; padding: 10px 14px; border-radius: 6px; outline: none; }
     input:focus { border-color: var(--primary); }
-    button { background: var(--primary); color: #000; border: none; padding: 10px 16px; border-radius: 6px; font-weight: 600; cursor: pointer; }
+    button { background: var(--primary); color: #000; border: none; padding: 8px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; transition: opacity 0.2s; }
     button:hover { opacity: 0.9; }
     .btn-danger { background: var(--danger); color: #fff; }
     .btn-warn { background: #eab308; color: #000; }
-    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.9rem; }
-    th, td { padding: 12px; text-align: left; border-bottom: 1px solid var(--border); }
-    th { color: var(--text-muted); font-size: 0.8rem; text-transform: uppercase; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.85rem; }
+    th, td { padding: 12px 10px; text-align: left; border-bottom: 1px solid var(--border); }
+    th { color: var(--text-muted); font-size: 0.75rem; text-transform: uppercase; }
     .badge { padding: 4px 8px; border-radius: 12px; font-size: 0.75rem; font-weight: bold; }
     .badge-on { background: rgba(37,211,102,0.2); color: #4ade80; }
     .badge-off { background: rgba(239,68,68,0.2); color: #f87171; }
+    .pill { display: inline-block; padding: 4px 8px; border-radius: 6px; font-size: 0.75rem; cursor: pointer; border: 1px solid var(--border); margin: 2px; }
+    .pill-active { background: rgba(59, 130, 246, 0.25); border-color: var(--accent); color: #93c5fd; }
+    .pill-inactive { background: #1a2234; color: #64748b; opacity: 0.6; }
     .hidden { display: none; }
   </style>
 </head>
@@ -45,8 +49,8 @@
   <div id="admin-view" class="hidden">
     <div class="header">
       <div>
-        <h1>Bot Maestro - Gestión de Cuentas</h1>
-        <p style="color: var(--text-muted); font-size: 0.85rem;">Control multi-sesión de WhatsApp</p>
+        <h1>Bot Maestro - Gestión SaaS</h1>
+        <p style="color: var(--text-muted); font-size: 0.85rem;">Control multi-sesión, paquetes y licencias</p>
       </div>
       <button onclick="logoutAdmin()" class="btn-danger">Cerrar Sesión</button>
     </div>
@@ -63,8 +67,8 @@
       </div>
 
       <div class="card">
-        <div style="display: flex; justify-content: space-between; align-items: center;">
-          <h3>Clientes Registrados</h3>
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+          <h3>Clientes & Paquetes Activos</h3>
           <button onclick="loadUsers()" style="background: #23304c; color: #fff;">↻ Actualizar</button>
         </div>
         <table>
@@ -72,11 +76,11 @@
             <tr>
               <th>Usuario</th>
               <th>Teléfono</th>
-              <th>Estado Cuenta</th>
+              <th>Cuenta</th>
               <th>WhatsApp</th>
               <th>Uptime</th>
+              <th>Paquetes Contratados (Clic para cambiar)</th>
               <th>Slots</th>
-              <th>Enviados / Fallidos</th>
               <th>Acciones</th>
             </tr>
           </thead>
@@ -89,9 +93,7 @@
   <script>
     let token = localStorage.getItem('bm_admin_token') || '';
 
-    if (token) {
-      checkAuth();
-    }
+    if (token) checkAuth();
 
     async function authAdmin() {
       const pass = document.getElementById('admin-pass').value;
@@ -143,22 +145,28 @@
         const isOnline = u.live_status === 'connected';
         const isSuspended = u.status === 'suspended';
 
+        const diffActive = u.mod_diffusion === 1;
+        const aiActive = u.mod_ai_sales === 1;
+        const groupActive = u.mod_group_admin === 1;
+
         tr.innerHTML = `
           <td><strong>${u.username}</strong></td>
           <td>+${u.phone}</td>
-          <td>
-            <span class="badge ${isSuspended ? 'badge-off' : 'badge-on'}">
-              ${u.status.toUpperCase()}
-            </span>
-          </td>
-          <td>
-            <span class="badge ${isOnline ? 'badge-on' : 'badge-off'}">
-              ${isOnline ? 'CONECTADO' : 'DESCONECTADO'}
-            </span>
-          </td>
+          <td><span class="badge ${isSuspended ? 'badge-off' : 'badge-on'}">${u.status.toUpperCase()}</span></td>
+          <td><span class="badge ${isOnline ? 'badge-on' : 'badge-off'}">${isOnline ? 'EN LÍNEA' : 'DESCONECTADO'}</span></td>
           <td>${u.uptime || '0m'}</td>
+          <td>
+            <span class="pill ${diffActive ? 'pill-active' : 'pill-inactive'}" onclick="toggleModule('${u.username}', 'mod_diffusion', ${diffActive ? 0 : 1})">
+              📢 Difusión ${diffActive ? '✓' : '✗'}
+            </span>
+            <span class="pill ${aiActive ? 'pill-active' : 'pill-inactive'}" onclick="toggleModule('${u.username}', 'mod_ai_sales', ${aiActive ? 0 : 1})">
+              🤖 Ventas IA ${aiActive ? '✓' : '✗'}
+            </span>
+            <span class="pill ${groupActive ? 'pill-active' : 'pill-inactive'}" onclick="toggleModule('${u.username}', 'mod_group_admin', ${groupActive ? 0 : 1})">
+              👥 Grupos ${groupActive ? '✓' : '✗'}
+            </span>
+          </td>
           <td>${u.max_slots}</td>
-          <td>📨 ${u.total_sent} · ❌ ${u.total_failed}</td>
           <td>
             <button onclick="toggleStatus('${u.username}', '${isSuspended ? 'active' : 'suspended'}')" class="${isSuspended ? 'btn-warn' : 'btn-danger'}" style="padding: 4px 8px; font-size: 0.75rem;">
               ${isSuspended ? 'Activar' : 'Suspender'}
@@ -172,6 +180,23 @@
       });
     }
 
+    async function toggleModule(username, moduleName, newValue) {
+      const user = (await (await fetch('/api/admin/users', { headers: { 'x-admin-password': token } })).json()).users.find(u => u.username === username);
+      const payload = {
+        mod_diffusion: user.mod_diffusion,
+        mod_ai_sales: user.mod_ai_sales,
+        mod_group_admin: user.mod_group_admin,
+        [moduleName]: newValue
+      };
+
+      await fetch(`/api/admin/users/${username}/modules`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-admin-password': token },
+        body: JSON.stringify(payload)
+      });
+      loadUsers();
+    }
+
     async function createUser(e) {
       e.preventDefault();
       const username = document.getElementById('new-user').value.trim();
@@ -180,10 +205,7 @@
 
       const res = await fetch('/api/admin/users', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-admin-password': token
-        },
+        headers: { 'Content-Type': 'application/json', 'x-admin-password': token },
         body: JSON.stringify({ username, phone, max_slots })
       });
       const data = await res.json();
@@ -198,17 +220,14 @@
     async function toggleStatus(username, newStatus) {
       await fetch(`/api/admin/users/${username}/status`, {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-admin-password': token
-        },
+        headers: { 'Content-Type': 'application/json', 'x-admin-password': token },
         body: JSON.stringify({ status: newStatus })
       });
       loadUsers();
     }
 
     async function deleteUser(username) {
-      if (!confirm(`¿Eliminar a ${username}? Esta acción cerrará su sesión y limpiará sus datos.`)) return;
+      if (!confirm(`¿Eliminar a ${username}? Esta acción cerrará su sesión.`)) return;
       await fetch(`/api/admin/users/${username}`, {
         method: 'DELETE',
         headers: { 'x-admin-password': token }
