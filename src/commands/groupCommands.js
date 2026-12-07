@@ -2,28 +2,51 @@ const sharp = require('sharp');
 const { downloadMediaMessage } = require('@whiskeysockets/baileys');
 const db = require('../database');
 
-// Comprueba si un usuario es administrador del grupo
-async function isSenderAdmin(sock, groupJid, senderJid) {
+// Normalizador de teléfonos para México (+52 1 ... vs +52 ...)
+function normalizePhone(p) {
+  let clean = (p || '').split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+  if (clean.startsWith('521') && clean.length === 13) {
+    clean = '52' + clean.slice(3);
+  }
+  return clean;
+}
+
+function isSameUser(jid1, jid2) {
+  if (!jid1 || !jid2) return false;
+  const n1 = normalizePhone(jid1);
+  const n2 = normalizePhone(jid2);
+  if (n1 && n2 && n1 === n2) return true;
   try {
-    const meta = await sock.groupMetadata(groupJid);
-    const cleanSender = senderJid.split('@')[0].split(':')[0];
-    const participant = meta.participants.find(p => p.id.split('@')[0].split(':')[0] === cleanSender);
-    return participant?.admin === 'admin' || participant?.admin === 'superadmin';
+    const { areJidsSameUser } = require('@whiskeysockets/baileys');
+    return areJidsSameUser(jid1, jid2);
   } catch (e) {
     return false;
   }
 }
 
-// Comprueba si el bot es administrador del grupo
+async function isSenderAdmin(sock, groupJid, senderJid) {
+  try {
+    const meta = await sock.groupMetadata(groupJid);
+    const participant = meta.participants.find(p => isSameUser(p.id, senderJid));
+    return participant?.admin === 'admin' || participant?.admin === 'superadmin';
+  } catch (e) { return false; }
+}
+
 async function isBotAdmin(sock, groupJid) {
   try {
     const meta = await sock.groupMetadata(groupJid);
-    const botClean = sock.user.id.split('@')[0].split(':')[0];
-    const botParticipant = meta.participants.find(p => p.id.split('@')[0].split(':')[0] === botClean);
+    const botId = sock.user.id;
+    const botParticipant = meta.participants.find(p => isSameUser(p.id, botId));
     return botParticipant?.admin === 'admin' || botParticipant?.admin === 'superadmin';
-  } catch (e) {
-    return false;
-  }
+  } catch (e) { return false; }
+}
+
+function parseTimeToMinutes(str) {
+  if (!str) return null;
+  const match = str.trim().toLowerCase().match(/^(\d+)(h|m)$/);
+  if (!match) return null;
+  const val = parseInt(match[1], 10);
+  return match[2] === 'h' ? val * 60 : val;
 }
 
 async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, isOwner) {
@@ -31,10 +54,9 @@ async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, is
   const cmd = parts[0].toLowerCase();
   const subCmd = (parts[1] || '').toLowerCase();
 
-  // Comprobar si el plan del usuario incluye moderación de grupos
   if (user.mod_group_admin !== 1) {
     await sock.sendMessage(groupJid, {
-      text: '⚠️ *MÓDULO NO CONTRATADO*\n\nEste bot no tiene activado el Módulo de Moderación Grupal. Contacta al administrador para habilitar este paquete.'
+      text: '⚠️ *MÓDULO NO CONTRATADO*\n\nEste bot no tiene activado el Módulo de Moderación Grupal.'
     }, { quoted: msg });
     return { success: false, handled: true };
   }
@@ -43,51 +65,178 @@ async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, is
   const botIsAdmin = await isBotAdmin(sock, groupJid);
   const settings = db.getGroupSettings(groupJid) || {};
 
-  // Modo Admin Solo: si está activo, los no-admins no pueden usar comandos
   if (settings.admin_only_bot === 1 && !senderIsAdmin) {
     return { success: false, handled: true };
   }
 
-  // ================= 1. MENÚ PRINCIPAL DEL GRUPO ================= //
+  // ================= 1. MENÚS GRUPALES ================= //
   if (cmd === '.menu' || cmd === '.menuadmins') {
-    const menuGrupal = `» 👋🏻 𝖻𝗂𝖾𝗇𝗏𝖾𝗇𝗂𝖽𝗈 𝖺𝗅 menu principal 𝖽𝖾 🫧🧽Admins 𝐤𝐞𝐥𝐩𝐢𝐱 𝐬𝐭𝐨𝐫𝐞🧽🫧 𝖺𝗊𝗎𝗂́ 𝖾𝗇𝖼𝗈𝗇𝗍𝗋𝖺𝗋𝖺𝗌 𝗅𝗈𝗌 𝖼𝗈𝗆𝖺𝗇𝖽𝗈𝗌 𝗉𝖺𝗋𝖺 𝗆𝖺𝗇𝗍𝖾𝗇𝖾𝗋 𝗎𝗇 𝗍𝗈𝗍𝖺𝗅 𝗈𝗋𝖽𝖾𝗇 𝖾𝗇 𝗍𝗎𝗌 Grupos!
+    const mode = settings.group_mode || 'general';
+
+    if (mode === 'freefire' && cmd === '.menu') {
+      return await sendFreeFireMenu(sock, groupJid, msg);
+    }
+    if (mode === 'ventas' && cmd === '.menu') {
+      return await sendVentasMenu(sock, groupJid, msg);
+    }
+
+    const menuGeneral = `» 👋🏻 𝖻𝗂𝖾𝗇𝗏𝖾𝗇𝗂𝖽𝗈 𝖺𝗅 menu principal 𝖽𝖾 🫧🧽Admins 𝐤𝐞𝐥𝐩𝐢𝐱 𝐬𝐭𝐨𝐫𝐞🧽🫧
 
 ╭┈┈⊰ 🪼 𝗣𝗥𝗜𝗡𝗖𝗜𝗣𝗔𝗟 🪼
 ┊ 🪼 *.menu*
-┊ 🐙 *.horario*
-┊ 🦀 *.n <aviso>* (Notificación hidetag)
-┊ 🫧 *.todos* (Mención general)
-┊ 🧽 *.s* (Crear Sticker respondiendo a foto)
+┊ 🐙 *.menuadmins*
+┊ 🦀 *.menuventas*
+┊ 🫧 *.menufreefire*
+┊ 🧽 *.horario*
+┊ 🌟 *.s* (Crear Sticker)
+╰┈┈┈┈┈┈┈┈┈⊰
+
+╭┈┈⊰ 📢 𝗖𝗢𝗠𝗨𝗡𝗜𝗖𝗔𝗗𝗢𝗦 📢
+┊ 📌 *.n <aviso>* (Aviso rápido)
+┊ ⏰ *.n 2h 4h <aviso>* (Seguimiento con insistencia)
+┊ 👥 *.todos* (Mención general)
 ╰┈┈┈┈┈┈┈┈┈⊰
 
 ╭┈┈⊰ ⚙️ 𝗠𝗢𝗗𝗘𝗥𝗔𝗖𝗜𝗢́𝗡 ⚙️
 ┊ 🛡️ *.on / .off antilink*
 ┊ 👋🏻 *.on / .off welcome*
 ┊ 🔒 *.on / .off modoadmin*
-┊ 🚫 *.kick* (Responde al mensaje o etiqueta)
-┊ 👑 *.promote* (Dar admin a un miembro)
-┊ 🗑️ *.del* (Eliminar mensaje respondiendo)
+┊ 🚫 *.kick* · 👑 *.promote* · 🗑️ *.del*
 ┊ 🚪 *.grupo abrir* / *.grupo cerrar*
 ┊ ⏰ *.sethorario <texto>*
 ┊ 💬 *.setwelcome <texto>*
+┊ 🏷️ *.setmodo <general | ventas | freefire>*
 ╰┈┈┈┈┈┈┈┈┈⊰`;
 
-    await sock.sendMessage(groupJid, { text: menuGrupal }, { quoted: msg });
+    await sock.sendMessage(groupJid, { text: menuGeneral }, { quoted: msg });
     return { success: true, handled: true };
   }
 
-  // ================= 2. STICKERS (.s) ================= //
+  if (cmd === '.menufreefire') return await sendFreeFireMenu(sock, groupJid, msg);
+  if (cmd === '.menuventas') return await sendVentasMenu(sock, groupJid, msg);
+
+  if (cmd === '.setmodo') {
+    if (!senderIsAdmin) {
+      await sock.sendMessage(groupJid, { text: '❌ Solo los administradores pueden cambiar el modo del grupo.' }, { quoted: msg });
+      return { success: false, handled: true };
+    }
+    const targetMode = subCmd;
+    if (!['general', 'ventas', 'freefire'].includes(targetMode)) {
+      await sock.sendMessage(groupJid, { text: '❌ Modos válidos: *.setmodo general*, *.setmodo ventas*, *.setmodo freefire*' }, { quoted: msg });
+      return { success: false, handled: true };
+    }
+    db.setGroupSetting(groupJid, user.username, 'group_mode', targetMode);
+    await sock.sendMessage(groupJid, { text: `✅ *Modo del grupo cambiado a [${targetMode.toUpperCase()}]*` }, { quoted: msg });
+    return { success: true, handled: true };
+  }
+
+  // ================= 2. COMUNICADOR INTELIGENTE (.n) ================= //
+  if (cmd === '.n') {
+    if (!senderIsAdmin) {
+      await sock.sendMessage(groupJid, { text: '❌ Solo los administradores pueden enviar comunicados.' }, { quoted: msg });
+      return { success: false, handled: true };
+    }
+
+    const time1 = parseTimeToMinutes(parts[1]);
+    const time2 = parseTimeToMinutes(parts[2]);
+
+    let isTrackingNotice = false;
+    let initialMins = 0;
+    let intervalHours = 4;
+    let noticeText = '';
+
+    if (time1 && time2) {
+      isTrackingNotice = true;
+      initialMins = time1;
+      intervalHours = Math.max(1, Math.round(time2 / 60));
+      noticeText = parts.slice(3).join(' ').trim();
+    } else if (time1) {
+      isTrackingNotice = true;
+      initialMins = time1;
+      intervalHours = 4;
+      noticeText = parts.slice(2).join(' ').trim();
+    } else {
+      noticeText = parts.slice(1).join(' ').trim();
+    }
+
+    if (!noticeText) {
+      await sock.sendMessage(groupJid, {
+        text: '❌ Escribe el mensaje del aviso.\nEjemplo: *.n Atención a todos hoy.* o *.n 2h 4h Confirmen de enterados.*'
+      }, { quoted: msg });
+      return { success: false, handled: true };
+    }
+
+    try {
+      const meta = await sock.groupMetadata(groupJid);
+      const allParticipants = meta.participants.map(p => p.id);
+
+      if (isTrackingNotice) {
+        const formattedNotice = `╭┈┈⊰ 📢 *COMUNICADO OBLIGATORIO* 📢
+┊
+┊ ${noticeText}
+┊
+╰┈┈┈┈┈┈┈┈┈⊰
+👉 *Por favor REACCIONA con cualquier emoji a este mensaje para confirmar que estás enterado(a).*
+⏳ _Tiempo límite para confirmar: ${parts[1]}_`;
+
+        const sentMsg = await sock.sendMessage(groupJid, { text: formattedNotice, mentions: allParticipants });
+        const deadlineDate = new Date(Date.now() + (initialMins * 60 * 1000));
+        const deadlineISO = deadlineDate.toISOString().replace('T', ' ').substring(0, 19);
+
+        db.createNotice({
+          username: user.username,
+          group_jid: groupJid,
+          group_name: meta.subject || 'Grupo',
+          message_id: sentMsg.key.id,
+          sender_jid: senderJid,
+          text: noticeText,
+          deadline_at: deadlineISO,
+          reminder_interval_hours: intervalHours
+        });
+      } else {
+        const quickNotice = `╭┈┈⊰ 📢 *AVISO DE ADMINISTRACIÓN* 📢
+┊
+┊ ${noticeText}
+┊
+╰┈┈┈┈┈┈┈┈┈⊰`;
+        await sock.sendMessage(groupJid, { text: quickNotice, mentions: allParticipants });
+      }
+
+      return { success: true, handled: true };
+    } catch (e) {
+      await sock.sendMessage(groupJid, { text: `❌ Error al notificar: ${e.message}` }, { quoted: msg });
+      return { success: false, handled: true };
+    }
+  }
+
+  // ================= 3. TAGALL (.todos) ================= //
+  if (cmd === '.todos') {
+    if (!senderIsAdmin) {
+      await sock.sendMessage(groupJid, { text: '❌ Solo administradores pueden usar .todos' }, { quoted: msg });
+      return { success: false, handled: true };
+    }
+    try {
+      const meta = await sock.groupMetadata(groupJid);
+      const allParticipants = meta.participants.map(p => p.id);
+      let tagList = `╭┈┈⊰ 📢 *CONVOCATORIA GENERAL (${allParticipants.length})* 📢\n`;
+      meta.participants.forEach(p => { tagList += `┊ 👤 @${p.id.split('@')[0]}\n`; });
+      tagList += `╰┈┈┈┈┈┈┈┈┈⊰`;
+      await sock.sendMessage(groupJid, { text: tagList, mentions: allParticipants });
+      return { success: true, handled: true };
+    } catch (e) {
+      await sock.sendMessage(groupJid, { text: `❌ Error: ${e.message}` }, { quoted: msg });
+      return { success: false, handled: true };
+    }
+  }
+
+  // ================= 4. STICKERS (.s) ================= //
   if (cmd === '.s' || cmd === '.sticker') {
     let targetMsg = msg.message?.imageMessage ? msg : null;
     const quotedImage = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage?.imageMessage;
-    if (quotedImage) {
-      targetMsg = { message: { imageMessage: quotedImage } };
-    }
+    if (quotedImage) targetMsg = { message: { imageMessage: quotedImage } };
 
     if (!targetMsg) {
-      await sock.sendMessage(groupJid, {
-        text: '❌ Para crear un sticker, envía una imagen con el texto *.s* o responde a una imagen con *.s*'
-      }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: '❌ Envía una foto con *.s* o responde a una foto con *.s*' }, { quoted: msg });
       return { success: false, handled: true };
     }
 
@@ -101,100 +250,42 @@ async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, is
       await sock.sendMessage(groupJid, { sticker: webpBuffer }, { quoted: msg });
       return { success: true, handled: true };
     } catch (e) {
-      await sock.sendMessage(groupJid, { text: `❌ Error al convertir sticker: ${e.message}` }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: `❌ Error sticker: ${e.message}` }, { quoted: msg });
       return { success: false, handled: true };
     }
   }
 
-  // ================= 3. HORARIO (.horario / .sethorario) ================= //
+  // ================= 5. HORARIO ================= //
   if (cmd === '.horario') {
     if (!settings.schedule_text) {
-      await sock.sendMessage(groupJid, {
-        text: 'ℹ️ No hay ningún horario configurado en este grupo.\n\n_Para configurar uno escribe: .sethorario <tu horario o reglas>_'
-      }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: 'ℹ️ No hay horario configurado. Configura uno con: *.sethorario <texto>*' }, { quoted: msg });
       return { success: true, handled: true };
     }
-    const horarioTxt = `┏━━━━━━━━━━━━━━━━━━━━━┓
-┃  ⏰ *HORARIO DEL GRUPO* ⏰
-┗━━━━━━━━━━━━━━━━━━━━━┛
-
-${settings.schedule_text}`;
-    await sock.sendMessage(groupJid, { text: horarioTxt }, { quoted: msg });
+    await sock.sendMessage(groupJid, {
+      text: `┏━━━━━━━━━━━━━━━━━━━━━┓\n┃  ⏰ *HORARIO DEL GRUPO* ⏰\n┗━━━━━━━━━━━━━━━━━━━━━┛\n\n${settings.schedule_text}`
+    }, { quoted: msg });
     return { success: true, handled: true };
   }
 
   if (cmd === '.sethorario') {
     if (!senderIsAdmin) {
-      await sock.sendMessage(groupJid, { text: '❌ Solo los administradores pueden configurar el horario.' }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: '❌ Solo administradores pueden configurar el horario.' }, { quoted: msg });
       return { success: false, handled: true };
     }
     const scheduleContent = parts.slice(1).join(' ').trim();
     if (!scheduleContent) {
-      await sock.sendMessage(groupJid, { text: '❌ Debes escribir el horario.\nEjemplo: *.sethorario Abierto de 9:00 AM a 10:00 PM todos los días*' }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: '❌ Escribe el horario. Ejemplo: *.sethorario Abierto de 9 AM a 10 PM*' }, { quoted: msg });
       return { success: false, handled: true };
     }
     db.setGroupSetting(groupJid, user.username, 'schedule_text', scheduleContent);
-    await sock.sendMessage(groupJid, { text: '✅ *Horario del grupo guardado con éxito.*' }, { quoted: msg });
+    await sock.sendMessage(groupJid, { text: '✅ *Horario guardado con éxito.*' }, { quoted: msg });
     return { success: true, handled: true };
   }
 
-  // ================= 4. COMANDO .n (NOTIFICACIÓN HIDETAG) ================= //
-  if (cmd === '.n') {
-    if (!senderIsAdmin) {
-      await sock.sendMessage(groupJid, { text: '❌ Solo los administradores pueden enviar notificaciones con mención general.' }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-    const noticeText = parts.slice(1).join(' ').trim();
-    if (!noticeText) {
-      await sock.sendMessage(groupJid, { text: '❌ Escribe el aviso a notificar.\nEjemplo: *.n Atención: Hoy cerramos a las 9 PM*' }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-
-    try {
-      const meta = await sock.groupMetadata(groupJid);
-      const allParticipants = meta.participants.map(p => p.id);
-      const formattedNotice = `╭┈┈⊰ 📢 *AVISO DE ADMINISTRACIÓN* 📢
-┊
-┊ ${noticeText}
-┊
-╰┈┈┈┈┈┈┈┈┈⊰`;
-      await sock.sendMessage(groupJid, {
-        text: formattedNotice,
-        mentions: allParticipants
-      });
-      return { success: true, handled: true };
-    } catch (e) {
-      await sock.sendMessage(groupJid, { text: `❌ Error al notificar: ${e.message}` }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-  }
-
-  // ================= 5. COMANDO .todos (TAGALL) ================= //
-  if (cmd === '.todos') {
-    if (!senderIsAdmin) {
-      await sock.sendMessage(groupJid, { text: '❌ Solo los administradores pueden usar .todos' }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-    try {
-      const meta = await sock.groupMetadata(groupJid);
-      const allParticipants = meta.participants.map(p => p.id);
-      let tagList = `╭┈┈⊰ 📢 *CONVOCATORIA GENERAL (${allParticipants.length})* 📢\n`;
-      meta.participants.forEach(p => {
-        tagList += `┊ 👤 @${p.id.split('@')[0]}\n`;
-      });
-      tagList += `╰┈┈┈┈┈┈┈┈┈⊰`;
-      await sock.sendMessage(groupJid, { text: tagList, mentions: allParticipants });
-      return { success: true, handled: true };
-    } catch (e) {
-      await sock.sendMessage(groupJid, { text: `❌ Error: ${e.message}` }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-  }
-
-  // ================= 6. ACTIVAR / DESACTIVAR MODOS (.on / .off) ================= //
+  // ================= 6. ACTIVAR / DESACTIVAR (.on / .off) ================= //
   if (cmd === '.on' || cmd === '.off') {
     if (!senderIsAdmin) {
-      await sock.sendMessage(groupJid, { text: '❌ Solo los administradores pueden cambiar los ajustes del grupo.' }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: '❌ Solo administradores pueden cambiar los ajustes.' }, { quoted: msg });
       return { success: false, handled: true };
     }
     const enable = (cmd === '.on') ? 1 : 0;
@@ -202,11 +293,11 @@ ${settings.schedule_text}`;
 
     if (subCmd === 'antilink') {
       if (enable && !botIsAdmin) {
-        await sock.sendMessage(groupJid, { text: '⚠️ Para activar Anti-Link, primero debes hacer Administrador al Bot en este grupo para que pueda borrar mensajes y expulsar.' }, { quoted: msg });
+        await sock.sendMessage(groupJid, { text: '⚠️ Haz Administrador al Bot primero para poder activar Anti-Link.' }, { quoted: msg });
         return { success: false, handled: true };
       }
       db.setGroupSetting(groupJid, user.username, 'antilink', enable);
-      await sock.sendMessage(groupJid, { text: `🛡️ *Anti-Link ${estadoStr}*\n_Cualquier enlace de otro grupo causará expulsión automática._` }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: `🛡️ *Anti-Link ${estadoStr}* (Expulsión automática activa)` }, { quoted: msg });
       return { success: true, handled: true };
     }
 
@@ -218,17 +309,14 @@ ${settings.schedule_text}`;
 
     if (subCmd === 'modoadmin') {
       db.setGroupSetting(groupJid, user.username, 'admin_only_bot', enable);
-      await sock.sendMessage(groupJid, { text: `🔒 *Modo Solo Admins ${estadoStr}*\n_El bot solo responderá comandos enviados por administradores._` }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: `🔒 *Modo Solo Admins ${estadoStr}*` }, { quoted: msg });
       return { success: true, handled: true };
     }
 
-    await sock.sendMessage(groupJid, {
-      text: '❌ Ajuste no reconocido.\nUsa:\n• *.on antilink* / *.off antilink*\n• *.on welcome* / *.off welcome*\n• *.on modoadmin* / *.off modoadmin*'
-    }, { quoted: msg });
+    await sock.sendMessage(groupJid, { text: '❌ Usa: *.on antilink*, *.on welcome*, o *.on modoadmin*' }, { quoted: msg });
     return { success: false, handled: true };
   }
 
-  // ================= 7. BIENVENIDA (.setwelcome) ================= //
   if (cmd === '.setwelcome') {
     if (!senderIsAdmin) {
       await sock.sendMessage(groupJid, { text: '❌ Solo administradores pueden configurar la bienvenida.' }, { quoted: msg });
@@ -236,50 +324,39 @@ ${settings.schedule_text}`;
     }
     const welcomeMsg = parts.slice(1).join(' ').trim();
     if (!welcomeMsg) {
-      await sock.sendMessage(groupJid, { text: '❌ Escribe el texto de bienvenida.\nEjemplo: *.setwelcome ¡Hola @user, bienvenido al grupo! Lee las reglas.*' }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: '❌ Ejemplo: *.setwelcome ¡Hola @user, bienvenido al grupo!*' }, { quoted: msg });
       return { success: false, handled: true };
     }
     db.setGroupSetting(groupJid, user.username, 'welcome_text', welcomeMsg);
-    await sock.sendMessage(groupJid, { text: '✅ *Mensaje de bienvenida guardado.* (Recuerda activar con *.on welcome*)' }, { quoted: msg });
+    await sock.sendMessage(groupJid, { text: '✅ *Bienvenida guardada.* (Actívala con *.on welcome*)' }, { quoted: msg });
     return { success: true, handled: true };
   }
 
-  // ================= 8. EXPULSAR (.kick) ================= //
+  // ================= 7. MODERACIÓN ADMINISTRATIVA ================= //
   if (cmd === '.kick') {
     if (!senderIsAdmin) {
-      await sock.sendMessage(groupJid, { text: '❌ Solo los administradores pueden expulsar miembros.' }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: '❌ Solo los administradores pueden usar .kick' }, { quoted: msg });
       return { success: false, handled: true };
     }
     if (!botIsAdmin) {
-      await sock.sendMessage(groupJid, { text: '⚠️ El bot necesita ser Administrador del grupo para poder expulsar miembros.' }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: '⚠️ El bot necesita ser Administrador para poder expulsar miembros.' }, { quoted: msg });
       return { success: false, handled: true };
     }
 
     const contextInfo = msg.message?.extendedTextMessage?.contextInfo;
-    let target = contextInfo?.participant;
-    if (!target && contextInfo?.mentionedJid?.length > 0) {
-      target = contextInfo.mentionedJid[0];
-    }
-
+    const target = contextInfo?.participant || (contextInfo?.mentionedJid?.length > 0 ? contextInfo.mentionedJid[0] : null);
     if (!target) {
-      await sock.sendMessage(groupJid, { text: '❌ Responde al mensaje del usuario que deseas expulsar con *.kick* o etiquétalo: *.kick @usuario*' }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: '❌ Responde al mensaje del usuario o etiquétalo: *.kick @usuario*' }, { quoted: msg });
       return { success: false, handled: true };
     }
-
-    try {
-      await sock.groupParticipantsUpdate(groupJid, [target], 'remove');
-      await sock.sendMessage(groupJid, { text: `🚫 @${target.split('@')[0]} fue expulsado del grupo.`, mentions: [target] });
-      return { success: true, handled: true };
-    } catch (e) {
-      await sock.sendMessage(groupJid, { text: `❌ No se pudo expulsar: ${e.message}` }, { quoted: msg });
-      return { success: false, handled: true };
-    }
+    await sock.groupParticipantsUpdate(groupJid, [target], 'remove');
+    await sock.sendMessage(groupJid, { text: `🚫 @${target.split('@')[0]} fue expulsado.`, mentions: [target] });
+    return { success: true, handled: true };
   }
 
-  // ================= 9. DAR ADMIN (.promote) ================= //
   if (cmd === '.promote') {
     if (!senderIsAdmin) {
-      await sock.sendMessage(groupJid, { text: '❌ Solo administradores pueden promover a otros miembros.' }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: '❌ Solo los administradores pueden promover miembros.' }, { quoted: msg });
       return { success: false, handled: true };
     }
     if (!botIsAdmin) {
@@ -288,27 +365,16 @@ ${settings.schedule_text}`;
     }
 
     const contextInfo = msg.message?.extendedTextMessage?.contextInfo;
-    let target = contextInfo?.participant;
-    if (!target && contextInfo?.mentionedJid?.length > 0) {
-      target = contextInfo.mentionedJid[0];
-    }
-
+    const target = contextInfo?.participant || (contextInfo?.mentionedJid?.length > 0 ? contextInfo.mentionedJid[0] : null);
     if (!target) {
-      await sock.sendMessage(groupJid, { text: '❌ Responde al mensaje del usuario con *.promote* o etiquétalo: *.promote @usuario*' }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: '❌ Responde al mensaje del usuario con *.promote*' }, { quoted: msg });
       return { success: false, handled: true };
     }
-
-    try {
-      await sock.groupParticipantsUpdate(groupJid, [target], 'promote');
-      await sock.sendMessage(groupJid, { text: `👑 @${target.split('@')[0]} ahora es Administrador del grupo.`, mentions: [target] });
-      return { success: true, handled: true };
-    } catch (e) {
-      await sock.sendMessage(groupJid, { text: `❌ Error: ${e.message}` }, { quoted: msg });
-      return { success: false, handled: true };
-    }
+    await sock.groupParticipantsUpdate(groupJid, [target], 'promote');
+    await sock.sendMessage(groupJid, { text: `👑 @${target.split('@')[0]} ahora es Administrador.`, mentions: [target] });
+    return { success: true, handled: true };
   }
 
-  // ================= 10. ELIMINAR MENSAJE (.del) ================= //
   if (cmd === '.del') {
     if (!senderIsAdmin) {
       await sock.sendMessage(groupJid, { text: '❌ Solo administradores pueden borrar mensajes con .del' }, { quoted: msg });
@@ -320,30 +386,19 @@ ${settings.schedule_text}`;
     }
 
     const contextInfo = msg.message?.extendedTextMessage?.contextInfo;
-    if (!contextInfo || !contextInfo.stanzaId) {
+    if (!contextInfo?.stanzaId) {
       await sock.sendMessage(groupJid, { text: '❌ Responde al mensaje que deseas borrar con *.del*' }, { quoted: msg });
       return { success: false, handled: true };
     }
-
-    try {
-      const deleteKey = {
-        remoteJid: groupJid,
-        fromMe: false,
-        id: contextInfo.stanzaId,
-        participant: contextInfo.participant
-      };
-      await sock.sendMessage(groupJid, { delete: deleteKey });
-      return { success: true, handled: true };
-    } catch (e) {
-      await sock.sendMessage(groupJid, { text: `❌ No se pudo borrar el mensaje: ${e.message}` }, { quoted: msg });
-      return { success: false, handled: true };
-    }
+    await sock.sendMessage(groupJid, {
+      delete: { remoteJid: groupJid, fromMe: false, id: contextInfo.stanzaId, participant: contextInfo.participant }
+    });
+    return { success: true, handled: true };
   }
 
-  // ================= 11. ABRIR / CERRAR GRUPO (.grupo abrir / cerrar) ================= //
   if (cmd === '.grupo') {
     if (!senderIsAdmin) {
-      await sock.sendMessage(groupJid, { text: '❌ Solo administradores pueden abrir o cerrar el grupo.' }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: '❌ Solo administradores pueden cambiar los ajustes del grupo.' }, { quoted: msg });
       return { success: false, handled: true };
     }
     if (!botIsAdmin) {
@@ -353,21 +408,53 @@ ${settings.schedule_text}`;
 
     if (subCmd === 'cerrar') {
       await sock.groupSettingUpdate(groupJid, 'announcement');
-      await sock.sendMessage(groupJid, { text: '🔒 *GRUPO CERRADO*\n_Solo los administradores pueden enviar mensajes ahora._' });
+      await sock.sendMessage(groupJid, { text: '🔒 *GRUPO CERRADO* (Solo administradores escriben).' });
       return { success: true, handled: true };
     }
-
     if (subCmd === 'abrir') {
       await sock.groupSettingUpdate(groupJid, 'not_announcement');
-      await sock.sendMessage(groupJid, { text: '🔓 *GRUPO ABIERTO*\n_Todos los integrantes pueden enviar mensajes._' });
+      await sock.sendMessage(groupJid, { text: '🔓 *GRUPO ABIERTO* (Todos pueden escribir).' });
       return { success: true, handled: true };
     }
-
     await sock.sendMessage(groupJid, { text: '❌ Usa: *.grupo abrir* o *.grupo cerrar*' }, { quoted: msg });
     return { success: false, handled: true };
   }
 
+  // ================= 8. DINÁMICAS COMPETITIVAS (FREE FIRE) ================= //
+  const ffCommands = ['.4vs4', '.6vs6', '.8vs8', '.12vs12', '.16vs16', '.20vs20', '.24vs24', '.donarsala', '.reglaslideres'];
+  if (ffCommands.includes(cmd)) {
+    const salaName = cmd.replace('.', '').toUpperCase();
+    if (cmd === '.donarsala') {
+      await sock.sendMessage(groupJid, {
+        text: '🎟️ *DONACIÓN DE SALA*\n\n¡Gracias por donar la sala para la escuadra! Pasa ID y clave al administrador.'
+      }, { quoted: msg });
+      return { success: true, handled: true };
+    }
+    if (cmd === '.reglaslideres') {
+      await sock.sendMessage(groupJid, {
+        text: '📜 *REGLAS DE LÍDERES*\n\n1. Respetar horarios pactados.\n2. Sin toxicidad.\n3. Grabación obligatoria si se solicita.'
+      }, { quoted: msg });
+      return { success: true, handled: true };
+    }
+
+    const tablaVersus = `┏━━━━━━━━━━━━━━━━━━━━━┓\n┃  🎮 *SALA ${salaName}* 🎮\n┗━━━━━━━━━━━━━━━━━━━━━┛\n\n👑 *ESCUADRA A:*\n1. \n2. \n3. \n4. \n\n⚔️ *ESCUADRA B:*\n1. \n2. \n3. \n4. \n\n⏰ Reacciona para apartar cupo.`;
+    await sock.sendMessage(groupJid, { text: tablaVersus }, { quoted: msg });
+    return { success: true, handled: true };
+  }
+
   return { success: false, handled: false };
+}
+
+async function sendFreeFireMenu(sock, groupJid, msg) {
+  const txt = `┏━━━━━━━━━━━━━━━━━━━━━┓\n┃  🎮 *MENÚ FREE FIRE* 🎮\n┗━━━━━━━━━━━━━━━━━━━━━┛\n\n╭┈┈⊰ 🪼 𝗦𝗔𝗟𝗔𝗦 🪼\n┊ 🌟 *.4vs4*\n┊ 🪼 *.6vs6*\n┊ 🐙 *.8vs8*\n┊ 🦀 *.12vs12*\n┊ 🫧 *.16vs16*\n┊ 🧽 *.20vs20*\n┊ 🌟 *.24vs24*\n┊ 🎟️ *.donarsala*\n┊ 📜 *.reglaslideres*\n╰┈┈┈┈┈┈┈┈┈⊰`;
+  await sock.sendMessage(groupJid, { text: txt }, { quoted: msg });
+  return { success: true, handled: true };
+}
+
+async function sendVentasMenu(sock, groupJid, msg) {
+  const txt = `┏━━━━━━━━━━━━━━━━━━━━━┓\n┃  🛍️ *MENÚ DE VENTAS* 🛍️\n┗━━━━━━━━━━━━━━━━━━━━━┛\n\n╭┈┈⊰ 🪼 𝗖𝗔𝗧𝗔́𝗟𝗢𝗚𝗢 🪼\n┊ 📦 *.stock*\n┊ 📜 *.horario*\n┊ 💳 *.bancas*\n┊ 🛡️ *.reglas*\n╰┈┈┈┈┈┈┈┈┈⊰`;
+  await sock.sendMessage(groupJid, { text: txt }, { quoted: msg });
+  return { success: true, handled: true };
 }
 
 module.exports = {
