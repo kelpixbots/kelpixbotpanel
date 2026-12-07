@@ -300,3 +300,31 @@ const dbRepo = {
 };
 
 module.exports = dbRepo;
+
+// Se crea la tabla adentro de bot_maestro.db
+db.exec(`
+  CREATE TABLE IF NOT EXISTS ignored_chats (
+    username TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    paused_until DATETIME,
+    PRIMARY KEY(username, phone)
+  );
+`);
+
+// Y los métodos para controlarla:
+dbRepo.silenciarChat = (username, phone) => {
+  return db.prepare('INSERT OR REPLACE INTO ignored_chats (username, phone, paused_until) VALUES (?, ?, NULL)').run(username, phone);
+};
+
+dbRepo.pausarPorHumano = (username, phone, horas = 24) => {
+  return db.prepare("INSERT OR REPLACE INTO ignored_chats (username, phone, paused_until) VALUES (?, ?, datetime('now', '+' || ? || ' hours'))").run(username, phone, horas);
+};
+
+dbRepo.estaSilenciado = (username, phone) => {
+  const row = db.prepare("SELECT * FROM ignored_chats WHERE username = ? AND phone = ? AND (paused_until IS NULL OR paused_until > datetime('now'))").get(username, phone);
+  return Boolean(row);
+};
+
+dbRepo.activarChat = (username, phone) => {
+  return db.prepare('DELETE FROM ignored_chats WHERE username = ? AND phone = ?').run(username, phone);
+};
