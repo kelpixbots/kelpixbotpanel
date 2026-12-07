@@ -2,14 +2,18 @@ const sharp = require('sharp');
 const { downloadMediaMessage } = require('@whiskeysockets/baileys');
 const db = require('../database');
 
-// Comprobar si el que envía la orden es Administrador (comparando los últimos 8 dígitos)
+// Comprobar si el emisor es Admin (reconociendo números con y sin lada)
 async function isSenderAdmin(sock, groupJid, senderJid) {
   try {
     const meta = await sock.groupMetadata(groupJid);
     const sClean = (senderJid || '').split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
     const participant = meta.participants.find(p => {
       const pClean = (p.id || '').split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
-      return pClean === sClean || (pClean.length >= 8 && sClean.length >= 8 && pClean.endsWith(sClean.slice(-8)));
+      return (
+        p.id === senderJid ||
+        pClean === sClean ||
+        (pClean.length >= 8 && sClean.length >= 8 && pClean.endsWith(sClean.slice(-8)))
+      );
     });
     return participant?.admin === 'admin' || participant?.admin === 'superadmin';
   } catch (e) {
@@ -17,12 +21,45 @@ async function isSenderAdmin(sock, groupJid, senderJid) {
   }
 }
 
-function parseTimeToMinutes(str) {
-  if (!str) return null;
-  const match = str.trim().toLowerCase().match(/^(\d+)(h|m)$/);
-  if (!match) return null;
-  const val = parseInt(match[1], 10);
-  return match[2] === 'h' ? val * 60 : val;
+// Analizador flexible de tiempos: acepta "5 min", "5m", "5 minutos", "2h", "4 horas", etc.
+function parseNoticeArgs(fullText) {
+  let raw = fullText.replace(/^\.n\s+/i, '').trim();
+  const timeRegex = /^(\d+)\s*(m|min|mins|minutos?|h|hrs?|horas?)\b\s*/i;
+
+  let time1Mins = null;
+  let time2Hours = null;
+
+  const match1 = raw.match(timeRegex);
+  if (match1) {
+    const val = parseInt(match1[1], 10);
+    const unit = match1[2].toLowerCase();
+    time1Mins = unit.startsWith('h') ? val * 60 : val;
+    raw = raw.slice(match1[0].length).trim();
+
+    const match2 = raw.match(timeRegex);
+    if (match2) {
+      const val2 = parseInt(match2[1], 10);
+      const unit2 = match2[2].toLowerCase();
+      const mins2 = unit2.startsWith('h') ? val2 * 60 : val2;
+      time2Hours = Math.max(1, Math.round(mins2 / 60));
+      raw = raw.slice(match2[0].length).trim();
+    }
+  }
+
+  return {
+    isTracking: Boolean(time1Mins),
+    initialMins: time1Mins || 0,
+    intervalHours: time2Hours || 4,
+    cleanMessage: raw
+  };
+}
+
+function formatFriendlyTime(totalMins) {
+  if (totalMins < 60) return `${totalMins} minuto${totalMins === 1 ? '' : 's'}`;
+  const hrs = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  if (mins === 0) return `${hrs} hora${hrs === 1 ? '' : 's'}`;
+  return `${hrs} h ${mins} min`;
 }
 
 async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, isOwner) {
@@ -47,7 +84,6 @@ async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, is
   // ================= 1. MENÚS GRUPALES ================= //
   if (cmd === '.menu' || cmd === '.menuadmins') {
     const mode = settings.group_mode || 'general';
-
     if (mode === 'freefire' && cmd === '.menu') return await sendFreeFireMenu(sock, groupJid, msg);
     if (mode === 'ventas' && cmd === '.menu') return await sendVentasMenu(sock, groupJid, msg);
 
@@ -64,7 +100,7 @@ async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, is
 
 ╭┈┈⊰ 📢 𝗖𝗢𝗠𝗨𝗡𝗜𝗖𝗔𝗗𝗢𝗦 📢
 ┊ 📌 *.n <aviso>* (Aviso rápido)
-┊ ⏰ *.n 2h 4h <aviso>* (Seguimiento insistente)
+┊ ⏰ *.n 5 min 4h <aviso>* (Comunicador con seguimiento)
 ┊ 👥 *.todos* (Mención general)
 ╰┈┈┈┈┈┈┈┈┈⊰
 
@@ -108,31 +144,11 @@ async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, is
       return { success: false, handled: true };
     }
 
-    const time1 = parseTimeToMinutes(parts[1]);
-    const time2 = parseTimeToMinutes(parts[2]);
+    const { isTracking, initialMins, intervalHours, cleanMessage } = parseNoticeArgs(text);
 
-    let isTrackingNotice = false;
-    let initialMins = 0;
-    let intervalHours = 4;
-    let noticeText = '';
-
-    if (time1 && time2) {
-      isTrackingNotice = true;
-      initialMins = time1;
-      intervalHours = Math.max(1, Math.round(time2 / 60));
-      noticeText = parts.slice(3).join(' ').trim();
-    } else if (time1) {
-      isTrackingNotice = true;
-      initialMins = time1;
-      intervalHours = 4;
-      noticeText = parts.slice(2).join(' ').trim();
-    } else {
-      noticeText = parts.slice(1).join(' ').trim();
-    }
-
-    if (!noticeText) {
+    if (!cleanMessage) {
       await sock.sendMessage(groupJid, {
-        text: '❌ Escribe el aviso.\nEjemplos:\n• *.n Atención a todos hoy.*\n• *.n 2h 4h Confirmen de enterados.*'
+        text: '❌ Escribe el aviso a notificar.\n\nEjemplos:\n• Aviso simple: *.n Mañana abrimos temprano*\n• Con seguimiento: *.n 5 min 4h Por favor confirmen de enterados*'
       }, { quoted: msg });
       return { success: false, handled: true };
     }
@@ -141,16 +157,21 @@ async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, is
       const meta = await sock.groupMetadata(groupJid);
       const allParticipants = meta.participants.map(p => p.id);
 
-      if (isTrackingNotice) {
-        const formattedNotice = `╭┈┈⊰ 📢 *COMUNICADO OBLIGATORIO* 📢
+      if (isTracking) {
+        const tiempoTexto = formatFriendlyTime(initialMins);
+        const noticeBody = `╭┈┈⊰ 📢 *AVISO DE ADMINISTRACIÓN* 📢
 ┊
-┊ ${noticeText}
+┊ ${cleanMessage}
 ┊
 ╰┈┈┈┈┈┈┈┈┈⊰
-👉 *Por favor REACCIONA con cualquier emoji a este mensaje para confirmar que estás enterado(a).*
-⏳ _Tiempo límite para confirmar: ${parts[1]}_`;
 
-        const sentMsg = await sock.sendMessage(groupJid, { text: formattedNotice, mentions: allParticipants });
+📌 *CONFIRMACIÓN DE LECTURA OBLIGATORIA*
+👉 Para confirmar, *reacciona con cualquier emoji* a este mensaje.
+⏳ *Plazo para confirmar:* Tienes *${tiempoTexto}*.
+⚠️ *Aviso del sistema:* Quienes no confirmen recibirán recordatorios automáticos por mensaje privado cada ${intervalHours} horas.`;
+
+        const sentMsg = await sock.sendMessage(groupJid, { text: noticeBody, mentions: allParticipants });
+
         const deadlineDate = new Date(Date.now() + (initialMins * 60 * 1000));
         const deadlineISO = deadlineDate.toISOString().replace('T', ' ').substring(0, 19);
 
@@ -160,14 +181,14 @@ async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, is
           group_name: meta.subject || 'Grupo',
           message_id: sentMsg.key.id,
           sender_jid: senderJid,
-          text: noticeText,
+          text: cleanMessage,
           deadline_at: deadlineISO,
           reminder_interval_hours: intervalHours
         });
       } else {
         const quickNotice = `╭┈┈⊰ 📢 *AVISO DE ADMINISTRACIÓN* 📢
 ┊
-┊ ${noticeText}
+┊ ${cleanMessage}
 ┊
 ╰┈┈┈┈┈┈┈┈┈⊰`;
         await sock.sendMessage(groupJid, { text: quickNotice, mentions: allParticipants });
@@ -175,7 +196,7 @@ async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, is
 
       return { success: true, handled: true };
     } catch (e) {
-      await sock.sendMessage(groupJid, { text: `❌ Error al notificar: ${e.message}` }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: `❌ Error al enviar comunicado: ${e.message}` }, { quoted: msg });
       return { success: false, handled: true };
     }
   }
@@ -256,7 +277,7 @@ async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, is
   // ================= 6. ACTIVAR / DESACTIVAR (.on / .off) ================= //
   if (cmd === '.on' || cmd === '.off') {
     if (!senderIsAdmin) {
-      await sock.sendMessage(groupJid, { text: '❌ Solo los administradores pueden cambiar los ajustes.' }, { quoted: msg });
+      await sock.sendMessage(groupJid, { text: '❌ Solo administradores pueden cambiar los ajustes.' }, { quoted: msg });
       return { success: false, handled: true };
     }
     const enable = (cmd === '.on') ? 1 : 0;
@@ -268,186 +289,4 @@ async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, is
       return { success: true, handled: true };
     }
 
-    if (subCmd === 'welcome') {
-      db.setGroupSetting(groupJid, user.username, 'welcome', enable);
-      await sock.sendMessage(groupJid, { text: `👋🏻 *Bienvenida automática ${estadoStr}*` }, { quoted: msg });
-      return { success: true, handled: true };
-    }
-
-    if (subCmd === 'modoadmin') {
-      db.setGroupSetting(groupJid, user.username, 'admin_only_bot', enable);
-      await sock.sendMessage(groupJid, { text: `🔒 *Modo Solo Admins ${estadoStr}*` }, { quoted: msg });
-      return { success: true, handled: true };
-    }
-
-    await sock.sendMessage(groupJid, { text: '❌ Usa: *.on antilink*, *.on welcome*, o *.on modoadmin*' }, { quoted: msg });
-    return { success: false, handled: true };
-  }
-
-  if (cmd === '.setwelcome') {
-    if (!senderIsAdmin) {
-      await sock.sendMessage(groupJid, { text: '❌ Solo administradores pueden configurar la bienvenida.' }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-    const welcomeMsg = parts.slice(1).join(' ').trim();
-    if (!welcomeMsg) {
-      await sock.sendMessage(groupJid, { text: '❌ Ejemplo: *.setwelcome ¡Hola @user, bienvenido al grupo!*' }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-    db.setGroupSetting(groupJid, user.username, 'welcome_text', welcomeMsg);
-    await sock.sendMessage(groupJid, { text: '✅ *Bienvenida guardada.* (Actívala con *.on welcome*)' }, { quoted: msg });
-    return { success: true, handled: true };
-  }
-
-  // ================= 7. ABRIR / CERRAR GRUPO (EJECUCIÓN DIRECTA) ================= //
-  if (cmd === '.grupo') {
-    if (!senderIsAdmin) {
-      await sock.sendMessage(groupJid, { text: '❌ Solo administradores pueden cambiar los ajustes del grupo.' }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-
-    if (subCmd === 'cerrar') {
-      try {
-        await sock.groupSettingUpdate(groupJid, 'announcement');
-        await sock.sendMessage(groupJid, { text: '🔒 *GRUPO CERRADO*\n_Solo los administradores pueden enviar mensajes ahora._' });
-        return { success: true, handled: true };
-      } catch (err) {
-        console.error('[Error .grupo cerrar]', err);
-        await sock.sendMessage(groupJid, { text: '⚠️ No se pudo cerrar el grupo. Verifica que el bot sea Administrador en WhatsApp.' }, { quoted: msg });
-        return { success: false, handled: true };
-      }
-    }
-
-    if (subCmd === 'abrir') {
-      try {
-        await sock.groupSettingUpdate(groupJid, 'not_announcement');
-        await sock.sendMessage(groupJid, { text: '🔓 *GRUPO ABIERTO*\n_Todos los integrantes pueden enviar mensajes._' });
-        return { success: true, handled: true };
-      } catch (err) {
-        console.error('[Error .grupo abrir]', err);
-        await sock.sendMessage(groupJid, { text: '⚠️ No se pudo abrir el grupo. Verifica que el bot sea Administrador en WhatsApp.' }, { quoted: msg });
-        return { success: false, handled: true };
-      }
-    }
-
-    await sock.sendMessage(groupJid, { text: '❌ Usa: *.grupo abrir* o *.grupo cerrar*' }, { quoted: msg });
-    return { success: false, handled: true };
-  }
-
-  // ================= 8. BORRAR MENSAJES (.del EJECUCIÓN DIRECTA) ================= //
-  if (cmd === '.del') {
-    if (!senderIsAdmin) {
-      await sock.sendMessage(groupJid, { text: '❌ Solo administradores pueden borrar mensajes con .del' }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-
-    const contextInfo = msg.message?.extendedTextMessage?.contextInfo;
-    if (!contextInfo?.stanzaId) {
-      await sock.sendMessage(groupJid, { text: '❌ Responde al mensaje que deseas borrar con *.del*' }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-
-    try {
-      await sock.sendMessage(groupJid, {
-        delete: {
-          remoteJid: groupJid,
-          fromMe: false,
-          id: contextInfo.stanzaId,
-          participant: contextInfo.participant
-        }
-      });
-      return { success: true, handled: true };
-    } catch (err) {
-      console.error('[Error .del]', err);
-      await sock.sendMessage(groupJid, { text: '⚠️ No se pudo borrar el mensaje. Verifica que el bot sea Administrador.' }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-  }
-
-  // ================= 9. EXPULSAR (.kick EJECUCIÓN DIRECTA) ================= //
-  if (cmd === '.kick') {
-    if (!senderIsAdmin) {
-      await sock.sendMessage(groupJid, { text: '❌ Solo los administradores pueden usar .kick' }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-
-    const contextInfo = msg.message?.extendedTextMessage?.contextInfo;
-    const target = contextInfo?.participant || (contextInfo?.mentionedJid?.length > 0 ? contextInfo.mentionedJid[0] : null);
-    if (!target) {
-      await sock.sendMessage(groupJid, { text: '❌ Responde al mensaje del usuario o etiquétalo: *.kick @usuario*' }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-
-    try {
-      await sock.groupParticipantsUpdate(groupJid, [target], 'remove');
-      await sock.sendMessage(groupJid, { text: `🚫 @${target.split('@')[0]} fue expulsado.`, mentions: [target] });
-      return { success: true, handled: true };
-    } catch (err) {
-      console.error('[Error .kick]', err);
-      await sock.sendMessage(groupJid, { text: '⚠️ No se pudo expulsar al usuario. Verifica que el bot sea Administrador.' }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-  }
-
-  // ================= 10. PROMOVER (.promote EJECUCIÓN DIRECTA) ================= //
-  if (cmd === '.promote') {
-    if (!senderIsAdmin) {
-      await sock.sendMessage(groupJid, { text: '❌ Solo los administradores pueden promover miembros.' }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-
-    const contextInfo = msg.message?.extendedTextMessage?.contextInfo;
-    const target = contextInfo?.participant || (contextInfo?.mentionedJid?.length > 0 ? contextInfo.mentionedJid[0] : null);
-    if (!target) {
-      await sock.sendMessage(groupJid, { text: '❌ Responde al mensaje del usuario con *.promote*' }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-
-    try {
-      await sock.groupParticipantsUpdate(groupJid, [target], 'promote');
-      await sock.sendMessage(groupJid, { text: `👑 @${target.split('@')[0]} ahora es Administrador.`, mentions: [target] });
-      return { success: true, handled: true };
-    } catch (err) {
-      console.error('[Error .promote]', err);
-      await sock.sendMessage(groupJid, { text: '⚠️ No se pudo promover al usuario. Verifica que el bot sea Administrador.' }, { quoted: msg });
-      return { success: false, handled: true };
-    }
-  }
-
-  // ================= 11. DINÁMICAS COMPETITIVAS ================= //
-  const ffCommands = ['.4vs4', '.6vs6', '.8vs8', '.12vs12', '.16vs16', '.20vs20', '.24vs24', '.donarsala', '.reglaslideres'];
-  if (ffCommands.includes(cmd)) {
-    const salaName = cmd.replace('.', '').toUpperCase();
-    if (cmd === '.donarsala') {
-      await sock.sendMessage(groupJid, { text: '🎟️ *DONACIÓN DE SALA*\n\n¡Gracias por donar la sala! Pasa ID y clave al admin.' }, { quoted: msg });
-      return { success: true, handled: true };
-    }
-    if (cmd === '.reglaslideres') {
-      await sock.sendMessage(groupJid, { text: '📜 *REGLAS DE LÍDERES*\n\n1. Respetar horarios pactados.\n2. Sin toxicidad.\n3. Grabación obligatoria.' }, { quoted: msg });
-      return { success: true, handled: true };
-    }
-
-    const tablaVersus = `┏━━━━━━━━━━━━━━━━━━━━━┓\n┃  🎮 *SALA ${salaName}* 🎮\n┗━━━━━━━━━━━━━━━━━━━━━┛\n\n👑 *ESCUADRA A:*\n1. \n2. \n3. \n4. \n\n⚔️ *ESCUADRA B:*\n1. \n2. \n3. \n4. \n\n⏰ Reacciona para apartar cupo.`;
-    await sock.sendMessage(groupJid, { text: tablaVersus }, { quoted: msg });
-    return { success: true, handled: true };
-  }
-
-  return { success: false, handled: false };
-}
-
-async function sendFreeFireMenu(sock, groupJid, msg) {
-  const txt = `┏━━━━━━━━━━━━━━━━━━━━━┓\n┃  🎮 *MENÚ FREE FIRE* 🎮\n┗━━━━━━━━━━━━━━━━━━━━━┛\n\n╭┈┈⊰ 🪼 𝗦𝗔𝗟𝗔𝗦 🪼\n┊ 🌟 *.4vs4*\n┊ 🪼 *.6vs6*\n┊ 🐙 *.8vs8*\n┊ 🦀 *.12vs12*\n┊ 🫧 *.16vs16*\n┊ 🧽 *.20vs20*\n┊ 🌟 *.24vs24*\n┊ 🎟️ *.donarsala*\n┊ 📜 *.reglaslideres*\n╰┈┈┈┈┈┈┈┈┈⊰`;
-  await sock.sendMessage(groupJid, { text: txt }, { quoted: msg });
-  return { success: true, handled: true };
-}
-
-async function sendVentasMenu(sock, groupJid, msg) {
-  const txt = `┏━━━━━━━━━━━━━━━━━━━━━┓\n┃  🛍️ *MENÚ DE VENTAS* 🛍️\n┗━━━━━━━━━━━━━━━━━━━━━┛\n\n╭┈┈⊰ 🪼 𝗖𝗔𝗧𝗔́𝗟𝗢𝗚𝗢 🪼\n┊ 📦 *.stock*\n┊ 📜 *.horario*\n┊ 💳 *.bancas*\n┊ 🛡️ *.reglas*\n╰┈┈┈┈┈┈┈┈┈⊰`;
-  await sock.sendMessage(groupJid, { text: txt }, { quoted: msg });
-  return { success: true, handled: true };
-}
-
-module.exports = {
-  handleGroupCommand,
-  isSenderAdmin
-};
+    if (subCmd === 'welcome')
