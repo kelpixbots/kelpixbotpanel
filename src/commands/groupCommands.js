@@ -2,21 +2,35 @@ const sharp = require('sharp');
 const { downloadMediaMessage } = require('@whiskeysockets/baileys');
 const db = require('../database');
 
-const getTarget = (m) => {
+function getCleanPhone(jid) {
+  if (!jid) return '';
+  let clean = jid.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+  if (clean.startsWith('521') && clean.length === 13) clean = '52' + clean.slice(3);
+  return clean;
+}
+
+function getTarget(m) {
   const c = m.message?.extendedTextMessage?.contextInfo;
   return c?.participant || (c?.mentionedJid?.length ? c.mentionedJid[0] : null);
-};
+}
 
-const isSenderAdmin = async (sock, gId, sId) => {
+// Reconocimiento infalible de administradores (limpiando sufijos :1, :2 de dispositivos)
+async function isSenderAdmin(sock, gId, sId) {
   try {
     const meta = await sock.groupMetadata(gId);
-    const s = (sId || '').replace(/[^0-9]/g, '');
+    const sPhone = getCleanPhone(sId);
     return meta.participants.some(p => {
-      const c = (p.id || '').replace(/[^0-9]/g, '');
-      return (p.id === sId || c === s || (c.length >= 8 && s.length >= 8 && c.endsWith(s.slice(-8)))) && (p.admin === 'admin' || p.admin === 'superadmin');
+      const isAdmin = p.admin === 'admin' || p.admin === 'superadmin';
+      if (!isAdmin) return false;
+      const pPhone = getCleanPhone(p.id);
+      if (p.id === sId) return true;
+      if (pPhone && sPhone && (pPhone === sPhone || pPhone.endsWith(sPhone.slice(-8)) || sPhone.endsWith(pPhone.slice(-8)))) {
+        return true;
+      }
+      return false;
     });
   } catch { return false; }
-};
+}
 
 function parseNotice(text) {
   let raw = text.replace(/^\.n\s+/i, '').trim();
@@ -181,7 +195,7 @@ async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, is
     return reply('✅ Bienvenida guardada.');
   }
 
-  // Moderación Directa (Sin bloqueos)
+  // Moderación Directa
   if (cmd === '.grupo') {
     if (!admin) return reply('❌ Solo administradores.');
     try {
@@ -229,9 +243,7 @@ async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, is
     if (cmd === '.donarsala') return reply('🎟️ ¡Gracias por donar la sala! Pasa ID y clave al admin.');
     if (cmd === '.reglaslideres') return reply('📜 *REGLAS:* Puntualidad, sin toxicidad, grabación si se pide.');
     const s = cmd.slice(1).toUpperCase();
-    return reply(`┏━━━━━━━━━━━━━━━━━━━━━┓\n┃  🎮 *SALA ${s}* 🎮\n┗━━━━━━━━━━━━━━━━━━━━━┛\n\n👑 *ESCUADRA A:*
-1. \n2. \n3. \n4. \n\n⚔️ *ESCUADRA B:*
-1. \n2. \n3. \n4. \n\n⏰ Reacciona para cupo.`);
+    return reply(`┏━━━━━━━━━━━━━━━━━━━━━┓\n┃  🎮 *SALA ${s}* 🎮\n┗━━━━━━━━━━━━━━━━━━━━━┛\n\n👑 *ESCUADRA A:*\n1. \n2. \n3. \n4. \n\n⚔️ *ESCUADRA B:*\n1. \n2. \n3. \n4. \n\n⏰ Reacciona para cupo.`);
   }
 
   return { success: false, handled: false };
