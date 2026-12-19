@@ -57,28 +57,23 @@ class BotManager {
     this.reconnectTimers = new Map();
   }
 
-  setIO(ioInstance) {
-    this.io = ioInstance;
-    this.startGlobalMetricsBroadcast();
+  setIO(io) {
+    this.io = io;
+    setInterval(() => {
+      for (const u of this.sessions.keys()) this.emitUserMetrics(u);
+    }, 5000);
   }
 
   getConnectedSessionsCount() {
-    let count = 0;
-    for (const session of this.sessions.values()) {
-      if (session.status === 'connected') count++;
-    }
-    return count;
+    let c = 0;
+    for (const s of this.sessions.values()) if (s.status === 'connected') c++;
+    return c;
   }
 
   getSessionStatus(username) {
     const s = this.sessions.get(username);
     if (!s) return { status: 'disconnected', pairingCode: null, qr: null, uptime: '0m' };
-    return {
-      status: s.status,
-      pairingCode: s.pairingCode,
-      qr: s.qrDataUrl,
-      uptime: formatUptime(s.connectedAt ? Date.now() - s.connectedAt : 0)
-    };
+    return { status: s.status, pairingCode: s.pairingCode, qr: s.qrDataUrl, uptime: formatUptime(s.connectedAt ? Date.now() - s.connectedAt : 0) };
   }
 
   emitToUser(username, event, data) {
@@ -86,58 +81,44 @@ class BotManager {
   }
 
   emitUserMetrics(username) {
-    const session = this.sessions.get(username);
-    const user = db.getUser(username);
-    if (!user) return;
-
-    const metrics = db.getMetrics(username) || { total_sent: 0, total_failed: 0 };
+    const s = this.sessions.get(username);
+    const u = db.getUser(username);
+    if (!u) return;
+    const m = db.getMetrics(username) || { total_sent: 0, total_failed: 0 };
     const slots = db.getUserSlots(username);
-    const activeSlots = slots.filter(s => s.active === 1).length;
-    const uptimeMs = (session && session.connectedAt) ? (Date.now() - session.connectedAt) : 0;
-    const memUsage = process.memoryUsage();
-
-    const data = {
+    const act = slots.filter(x => x.active === 1).length;
+    const mem = process.memoryUsage();
+    this.emitToUser(username, 'metrics_update', {
       username,
-      status: session ? session.status : 'disconnected',
-      uptime: formatUptime(uptimeMs),
-      total_sent: metrics.total_sent,
-      total_failed: metrics.total_failed,
-      active_slots: activeSlots,
-      max_slots: user.max_slots,
-      mod_diffusion: user.mod_diffusion,
-      mod_ai_sales: user.mod_ai_sales,
-      mod_group_admin: user.mod_group_admin,
-      ram_used_mb: Math.round(memUsage.rss / (1024 * 1024)),
-      ram_total_gb: (os.totalmem() / (1024 * 1024 * 1024)).toFixed(1),
+      status: s ? s.status : 'disconnected',
+      uptime: formatUptime(s && s.connectedAt ? Date.now() - s.connectedAt : 0),
+      total_sent: m.total_sent,
+      total_failed: m.total_failed,
+      active_slots: act,
+      max_slots: u.max_slots,
+      mod_diffusion: u.mod_diffusion,
+      mod_ai_sales: u.mod_ai_sales,
+      mod_group_admin: u.mod_group_admin,
+      ram_used_mb: Math.round(mem.rss / 1048576),
+      ram_total_gb: (os.totalmem() / 1073741824).toFixed(1),
       active_bots: this.getConnectedSessionsCount()
-    };
-    this.emitToUser(username, 'metrics_update', data);
-  }
-
-  startGlobalMetricsBroadcast() {
-    setInterval(() => {
-      for (const username of this.sessions.keys()) this.emitUserMetrics(username);
-    }, 5000);
+    });
   }
 
   async startSession(username, requestPairing = false) {
-    const user = db.getUser(username);
-    if (!user || user.status === 'suspended') return { success: false, message: 'Usuario no activo' };
-
-    if (this.sessions.has(username)) {
-      const existing = this.sessions.get(username);
-      if (existing.status === 'connected') return { success: true, message: 'Sesión ya conectada' };
-    }
+    const u = db.getUser(username);
+    if (!u || u.status === 'suspended') return { success: false, message: 'Usuario inactivo' };
+    if (this.sessions.has(username) && this.sessions.get(username).status === 'connected') return { success: true };
 
     if (this.reconnectTimers.has(username)) {
       clearTimeout(this.reconnectTimers.get(username));
       this.reconnectTimers.delete(username);
     }
 
-    const sessionDir = getSessionDir(username);
-    if (!fs.existsSync(sessionDir)) fs.mkdirSync(sessionDir, { recursive: true });
+    const sDir = getSessionDir(username);
+    if (!fs.existsSync(sDir)) fs.mkdirSync(sDir, { recursive: true });
 
-    const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+    const { state, saveCreds } = await useMultiFileAuthState(sDir);
     const { version } = await fetchLatestBaileysVersion();
 
     const sock = makeWASocket({
@@ -149,67 +130,46 @@ class BotManager {
       syncFullHistory: false
     });
 
-    const sessionData = {
-      sock,
-      username,
-      phone: user.phone,
-      status: 'connecting',
-      pairingCode: null,
-      qrDataUrl: null,
-      connectedAt: null
-    };
-
-    this.sessions.set(username, sessionData);
+    const sData = { sock, username, phone: u.phone, status: 'connecting', pairingCode: null, qrDataUrl: null, connectedAt: null };
+    this.sessions.set(username, sData);
 
     if (requestPairing && !sock.authState.creds.registered) {
       setTimeout(async () => {
         try {
-          const cleanPhone = user.phone.replace(/[^0-9]/g, '');
-          const code = await sock.requestPairingCode(cleanPhone);
-          sessionData.pairingCode = code;
+          const code = await sock.requestPairingCode(u.phone.replace(/[^0-9]/g, ''));
+          sData.pairingCode = code;
           this.emitToUser(username, 'pairing_code', { code });
-        } catch (err) {
-          this.emitToUser(username, 'session_error', { message: 'Error en Pairing Code' });
-        }
+        } catch {}
       }, 1500);
     }
 
-    sock.ev.on('connection.update', async (update) => {
-      const { connection, lastDisconnect, qr } = update;
+    sock.ev.on('connection.update', async (up) => {
+      const { connection, lastDisconnect, qr } = up;
       if (qr) {
-        try {
-          const qrDataUrl = await qrcode.toDataURL(qr);
-          sessionData.qrDataUrl = qrDataUrl;
-          this.emitToUser(username, 'qr_update', { qr: qrDataUrl });
-        } catch (e) {}
+        try { sData.qrDataUrl = await qrcode.toDataURL(qr); this.emitToUser(username, 'qr_update', { qr: sData.qrDataUrl }); } catch {}
       }
-
       if (connection === 'open') {
-        sessionData.status = 'connected';
-        sessionData.connectedAt = Date.now();
+        sData.status = 'connected';
+        sData.connectedAt = Date.now();
         db.updateLastConnected(username);
         this.emitToUser(username, 'connection_status', { status: 'connected' });
         this.emitUserMetrics(username);
-        console.log(`[Baileys] Sesión lista y conectada: ${username} (+${user.phone})`);
+        console.log(`[Baileys] Sesión lista y conectada: ${username} (+${u.phone})`);
       }
-
       if (connection === 'close') {
-        const isLoggedOut = lastDisconnect?.error?.output?.statusCode === DisconnectReason.loggedOut;
-        sessionData.status = 'disconnected';
-        sessionData.connectedAt = null;
+        const loggedOut = lastDisconnect?.error?.output?.statusCode === DisconnectReason.loggedOut;
+        sData.status = 'disconnected';
+        sData.connectedAt = null;
         this.emitToUser(username, 'connection_status', { status: 'disconnected' });
-
-        if (isLoggedOut) {
-          console.log(`[Baileys] Sesión cerrada (LoggedOut): ${username}`);
+        if (loggedOut) {
+          console.log(`[Baileys] Sesión cerrada: ${username}`);
           this.cleanupSessionFolder(username);
           this.sessions.delete(username);
         } else {
-          const cu = db.getUser(username);
-          if (cu && cu.status === 'active') {
-            const timer = setTimeout(() => {
-              this.startSession(username, false).catch(() => {});
-            }, 5000);
-            this.reconnectTimers.set(username, timer);
+          const cur = db.getUser(username);
+          if (cur && cur.status === 'active') {
+            const tm = setTimeout(() => this.startSession(username, false).catch(() => {}), 5000);
+            this.reconnectTimers.set(username, tm);
           }
         }
       }
@@ -217,39 +177,31 @@ class BotManager {
 
     sock.ev.on('creds.update', saveCreds);
 
-    // Rastreador de reacciones del Comunicador
+    // Reacciones comunicador
     sock.ev.on('messages.reaction', async (reactions) => {
       try {
         if (!reactions) return;
         for (const r of reactions) {
-          const msgId = r.key?.id;
-          const emoji = r.reaction?.text;
+          const msgId = r.key?.id, emoji = r.reaction?.text;
           if (!msgId || !emoji) continue;
           const notice = db.getNoticeByMessageId(msgId);
           if (!notice || notice.status !== 'active') continue;
           const pJid = r.key?.participant || r.participant || r.key?.remoteJid;
           if (!pJid) continue;
           db.recordNoticeReaction(notice.id, pJid, emoji);
-
           const meta = await sock.groupMetadata(notice.group_jid);
           const reacted = new Set(db.getNoticeReactions(notice.id).map(x => x.participant_jid.split('@')[0].split(':')[0]));
-          const botClean = sock.user.id.split('@')[0].split(':')[0];
-          const senderClean = notice.sender_jid.split('@')[0].split(':')[0];
-          const pending = meta.participants.filter(p => {
-            const c = p.id.split('@')[0].split(':')[0];
-            return c !== botClean && c !== senderClean && !reacted.has(c);
-          });
-          if (pending.length === 0) {
+          const bCl = sock.user.id.split('@')[0].split(':')[0], sCl = notice.sender_jid.split('@')[0].split(':')[0];
+          const pend = meta.participants.filter(p => { const c = p.id.split('@')[0].split(':')[0]; return c !== bCl && c !== sCl && !reacted.has(c); });
+          if (pend.length === 0) {
             db.updateNoticeNextRun(notice.id, null, notice.reminder_count, 'completed');
-            await sock.sendMessage(notice.group_jid, { text: '🎉 *¡TODOS ENTERADOS!*
-
-Todos los integrantes confirmaron con su reacción.' });
+            await sock.sendMessage(notice.group_jid, { text: '🎉 *¡TODOS ENTERADOS!*\n\nTodos los integrantes confirmaron con su reacción.' });
           }
         }
-      } catch (e) {}
+      } catch {}
     });
 
-    // Bienvenida en grupos
+    // Bienvenida
     sock.ev.on('group-participants.update', async ({ id, participants, action }) => {
       try {
         if (action !== 'add') return;
@@ -257,94 +209,75 @@ Todos los integrantes confirmaron con su reacción.' });
         if (!cfg || cfg.welcome !== 1) return;
         const tpl = cfg.welcome_text || '¡Hola @user! Bienvenido(a) al grupo.';
         for (const uJid of participants) {
-          const msg = tpl.replace(/@user/gi, `@${uJid.split('@')[0]}`);
-          await sock.sendMessage(id, { text: msg, mentions: [uJid] });
+          await sock.sendMessage(id, { text: tpl.replace(/@user/gi, `@${uJid.split('@')[0]}`), mentions: [uJid] });
         }
-      } catch (e) {}
+      } catch {}
     });
 
     // Mensajes entrantes
     sock.ev.on('messages.upsert', async ({ messages }) => {
       try {
-        if (!messages || messages.length === 0) return;
+        if (!messages?.length) return;
         for (const msg of messages) {
-          if (!msg || !msg.message) continue;
+          if (!msg?.message) continue;
           const unwrapped = unwrapMessage(msg.message);
           if (unwrapped.audioMessage) continue;
 
-          const remoteJid = msg.key.remoteJid || '';
-          const isGroup = remoteJid.endsWith('@g.us');
-          const isFromMe = Boolean(msg.key.fromMe);
+          const rJid = msg.key.remoteJid || '', isGroup = rJid.endsWith('@g.us'), fromMe = Boolean(msg.key.fromMe);
+          const sJid = msg.key.participant || rJid;
+          const sPhone = sJid.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+          const aPhone = u.phone.replace(/[^0-9]/g, '');
+          const isOwner = fromMe || (normalizePhone(sPhone) === normalizePhone(aPhone));
+          const textContent = extractMessageText(msg);
+          if (!textContent) continue;
 
-          const senderJid = msg.key.participant || remoteJid;
-          const senderPhone = senderJid.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
-          const authorizedPhone = user.phone.replace(/[^0-9]/g, '');
-          const isOwner = isFromMe || (normalizePhone(senderPhone) === normalizePhone(authorizedPhone));
-
-          const messageContent = extractMessageText(msg);
-          if (!messageContent) continue;
-
-          // Grupos
           if (isGroup) {
-            const groupSettings = db.getGroupSettings(remoteJid) || {};
-            if (groupSettings.antilink === 1 && !isFromMe) {
-              const hasLink = /chat\.whatsapp\.com\/[a-zA-Z0-9]+/i.test(messageContent);
-              if (hasLink) {
-                const isAdmin = await isSenderAdmin(sock, remoteJid, senderJid);
-                if (!isAdmin) {
-                  try {
-                    await sock.sendMessage(remoteJid, { delete: msg.key });
-                    await sock.groupParticipantsUpdate(remoteJid, [senderJid], 'remove');
-                    await sock.sendMessage(remoteJid, { text: `🛡️ @${senderPhone} expulsado por enviar enlaces.`, mentions: [senderJid] });
-                  } catch (e) {}
-                  continue;
-                }
+            const gSettings = db.getGroupSettings(rJid) || {};
+            if (gSettings.antilink === 1 && !fromMe && /chat\.whatsapp\.com\/[a-zA-Z0-9]+/i.test(textContent)) {
+              const isAdmin = await isSenderAdmin(sock, rJid, sJid);
+              if (!isAdmin) {
+                try {
+                  await sock.sendMessage(rJid, { delete: msg.key });
+                  await sock.groupParticipantsUpdate(rJid, [sJid], 'remove');
+                  await sock.sendMessage(rJid, { text: `🛡️ @${sPhone} expulsado por enviar enlaces.`, mentions: [sJid] });
+                } catch {}
+                continue;
               }
             }
-
-            if (messageContent.startsWith('.')) {
-              console.log(`👥 [Comando Grupo] ${remoteJid} | De: ${senderPhone} | Texto: "${messageContent}"`);
-              await handleGroupCommand(sock, msg, messageContent, remoteJid, senderJid, user, isOwner);
+            if (textContent.startsWith('.')) {
+              console.log(`👥 [Grupo] ${rJid} | De: ${sPhone} | "${textContent}"`);
+              await handleGroupCommand(sock, msg, textContent, rJid, sJid, u, isOwner);
             }
             continue;
           }
 
-          // Privado Dueño
-          if (messageContent.startsWith('.')) {
-            console.log(`📩 [Comando Privado] ${username} | De: ${senderPhone || 'Tú'} | Texto: "${messageContent}"`);
+          // Privado
+          if (textContent.startsWith('.')) {
+            console.log(`📩 [Privado] ${username} | De: ${sPhone || 'Tú'} | "${textContent}"`);
             if (!isOwner) continue;
-
-            const result = await handleCommand(sock, msg, messageContent, sessionData, this);
-            if (!result || !result.success) {
-              try { await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } }); } catch (e) {}
-              const reason = result?.reason || `El comando "${messageContent.split(' ')[0]}" no existe.`;
-              const suggestion = result?.suggestion || '• Escribe *.menu* para abrir el panel.
-• Escribe *.guia* para ver el instructivo.';
-              await sock.sendMessage(remoteJid, { text: `❌ *COMANDO NO VÁLIDO*
-
-⚠️ *Razón:* ${reason}
-
-💡 *Cómo solucionarlo:*
-${suggestion}` }, { quoted: msg });
+            const res = await handleCommand(sock, msg, textContent, sData, this);
+            if (!res || !res.success) {
+              try { await sock.sendMessage(rJid, { react: { text: '❌', key: msg.key } }); } catch {}
+              const reason = res?.reason || `El comando "${textContent.split(' ')[0]}" no existe.`;
+              const sugg = res?.suggestion || '• Escribe *.menu* para abrir el panel.\n• Escribe *.guia* para ver el instructivo.';
+              await sock.sendMessage(rJid, { text: `❌ *COMANDO NO VÁLIDO*\n\n⚠️ *Razón:* ${reason}\n\n💡 *Cómo solucionarlo:*\n${sugg}` }, { quoted: msg });
             } else {
-              try { await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }); } catch (e) {}
+              try { await sock.sendMessage(rJid, { react: { text: '✅', key: msg.key } }); } catch {}
             }
             continue;
           }
 
-          // Privado Cliente Externo (IA Ventas)
-          if (!isOwner && !isFromMe) {
-            if (!db.isAIActive(username)) continue;
-            const lastTime = lastAIReplyMap.get(remoteJid) || 0;
-            if (Date.now() - lastTime < 3000) continue;
-            lastAIReplyMap.set(remoteJid, Date.now());
-
-            console.log(`🤖 [Cliente Privado] +${senderPhone}: "${messageContent}"`);
+          // IA Ventas
+          if (!isOwner && !fromMe && db.isAIActive(username)) {
+            const last = lastAIReplyMap.get(rJid) || 0;
+            if (Date.now() - last < 3000) continue;
+            lastAIReplyMap.set(rJid, Date.now());
+            console.log(`🤖 [IA] +${sPhone}: "${textContent}"`);
             try {
-              await sock.sendPresenceUpdate('composing', remoteJid);
-              const aiReply = await aiService.generateSalesResponse(username, messageContent);
-              if (aiReply) await sock.sendMessage(remoteJid, { text: aiReply });
-            } catch (err) {}
+              await sock.sendPresenceUpdate('composing', rJid);
+              const reply = await aiService.generateSalesResponse(username, textContent);
+              if (reply) await sock.sendMessage(rJid, { text: reply });
+            } catch {}
           }
         }
       } catch (err) {
@@ -352,39 +285,34 @@ ${suggestion}` }, { quoted: msg });
       }
     });
 
-    return { success: true, message: 'Motor iniciado' };
+    return { success: true };
   }
 
   async logoutSession(username) {
-    const session = this.sessions.get(username);
-    if (session && session.sock) {
-      try { await session.sock.logout(); } catch (e) {}
-    }
+    const s = this.sessions.get(username);
+    if (s?.sock) { try { await s.sock.logout(); } catch {} }
     this.cleanupSessionFolder(username);
     this.sessions.delete(username);
     this.emitToUser(username, 'connection_status', { status: 'disconnected' });
-    return { success: true, message: 'Desvinculado' };
+    return { success: true };
   }
 
   cleanupSessionFolder(username) {
     const p1 = path.join(__dirname, '..', 'sessions', username);
     const p2 = path.join(__dirname, '..', 'data', 'sessions', username);
-    try { if (fs.existsSync(p1)) fs.rmSync(p1, { recursive: true, force: true }); } catch (e) {}
-    try { if (fs.existsSync(p2)) fs.rmSync(p2, { recursive: true, force: true }); } catch (e) {}
+    try { if (fs.existsSync(p1)) fs.rmSync(p1, { recursive: true, force: true }); } catch {}
+    try { if (fs.existsSync(p2)) fs.rmSync(p2, { recursive: true, force: true }); } catch {}
   }
 
   initAllActiveSessions() {
     console.log('[BotManager] Restaurando sesiones guardadas...');
     const users = db.getAllUsers();
-    for (const user of users) {
-      if (user.status === 'active') {
-        const dir = getSessionDir(user.username);
-        const credsFile = path.join(dir, 'creds.json');
-        if (fs.existsSync(credsFile)) {
-          console.log(`[BotManager] Autoconectando sesión: ${user.username}`);
-          this.startSession(user.username, false).catch(err => {
-            console.error(`[Boot Error] ${user.username}:`, err.message);
-          });
+    for (const u of users) {
+      if (u.status === 'active') {
+        const sDir = getSessionDir(u.username);
+        if (fs.existsSync(path.join(sDir, 'creds.json'))) {
+          console.log(`[BotManager] Autoconectando sesión: ${u.username}`);
+          this.startSession(u.username, false).catch(e => console.error(`[Boot Error] ${u.username}:`, e.message));
         }
       }
     }
