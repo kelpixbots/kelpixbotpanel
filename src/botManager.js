@@ -11,48 +11,43 @@ const qrcode = require('qrcode');
 const os = require('os');
 const db = require('./database');
 const { handleCommand, formatUptime } = require('./commands/baseCommands');
-const { handleGroupCommand, isSenderAdmin, isBotAdmin } = require('./commands/groupCommands');
+const { handleGroupCommand, isSenderAdmin } = require('./commands/groupCommands');
 const aiService = require('./services/aiService');
 
 const lastAIReplyMap = new Map();
 
 function normalizePhone(p) {
-  let clean = (p || '').replace(/[^0-9]/g, '');
-  if (clean.startsWith('521') && clean.length === 13) {
-    clean = '52' + clean.slice(3);
-  }
+  let clean = (p || '').split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+  if (clean.startsWith('521') && clean.length === 13) clean = '52' + clean.slice(3);
   return clean;
+}
+
+function getSessionDir(username) {
+  const p1 = path.join(__dirname, '..', 'sessions', username);
+  const p2 = path.join(__dirname, '..', 'data', 'sessions', username);
+  if (fs.existsSync(path.join(p2, 'creds.json'))) return p2;
+  if (fs.existsSync(path.join(p1, 'creds.json'))) return p1;
+  return process.env.RAILWAY_ENVIRONMENT ? p2 : p1;
 }
 
 function unwrapMessage(m) {
   if (!m) return {};
-  let current = m;
-  while (current) {
-    if (current.deviceSentMessage?.message) {
-      current = current.deviceSentMessage.message;
-    } else if (current.ephemeralMessage?.message) {
-      current = current.ephemeralMessage.message;
-    } else if (current.viewOnceMessage?.message) {
-      current = current.viewOnceMessage.message;
-    } else if (current.viewOnceMessageV2?.message) {
-      current = current.viewOnceMessageV2.message;
-    } else if (current.documentWithCaptionMessage?.message) {
-      current = current.documentWithCaptionMessage.message;
-    } else {
-      break;
-    }
+  let cur = m;
+  while (cur) {
+    if (cur.deviceSentMessage?.message) cur = cur.deviceSentMessage.message;
+    else if (cur.ephemeralMessage?.message) cur = cur.ephemeralMessage.message;
+    else if (cur.viewOnceMessage?.message) cur = cur.viewOnceMessage.message;
+    else if (cur.viewOnceMessageV2?.message) cur = cur.viewOnceMessageV2.message;
+    else if (cur.documentWithCaptionMessage?.message) cur = cur.documentWithCaptionMessage.message;
+    else break;
   }
-  return current || {};
+  return cur || {};
 }
 
 function extractMessageText(msg) {
   if (!msg || !msg.message) return '';
   const m = unwrapMessage(msg.message);
-  return m.conversation ||
-    m.extendedTextMessage?.text ||
-    m.imageMessage?.caption ||
-    m.videoMessage?.caption ||
-    '';
+  return (m.conversation || m.extendedTextMessage?.text || m.imageMessage?.caption || m.videoMessage?.caption || '').trim();
 }
 
 class BotManager {
@@ -78,19 +73,16 @@ class BotManager {
   getSessionStatus(username) {
     const s = this.sessions.get(username);
     if (!s) return { status: 'disconnected', pairingCode: null, qr: null, uptime: '0m' };
-    const uptimeStr = formatUptime(s.connectedAt ? Date.now() - s.connectedAt : 0);
     return {
       status: s.status,
       pairingCode: s.pairingCode,
       qr: s.qrDataUrl,
-      uptime: uptimeStr
+      uptime: formatUptime(s.connectedAt ? Date.now() - s.connectedAt : 0)
     };
   }
 
   emitToUser(username, event, data) {
-    if (this.io) {
-      this.io.to(`user_${username}`).emit(event, data);
-    }
+    if (this.io) this.io.to(`user_${username}`).emit(event, data);
   }
 
   emitUserMetrics(username) {
@@ -102,10 +94,7 @@ class BotManager {
     const slots = db.getUserSlots(username);
     const activeSlots = slots.filter(s => s.active === 1).length;
     const uptimeMs = (session && session.connectedAt) ? (Date.now() - session.connectedAt) : 0;
-
     const memUsage = process.memoryUsage();
-    const ramUsedMB = Math.round(memUsage.rss / (1024 * 1024));
-    const ramTotalGB = (os.totalmem() / (1024 * 1024 * 1024)).toFixed(1);
 
     const data = {
       username,
@@ -118,33 +107,26 @@ class BotManager {
       mod_diffusion: user.mod_diffusion,
       mod_ai_sales: user.mod_ai_sales,
       mod_group_admin: user.mod_group_admin,
-      ram_used_mb: ramUsedMB,
-      ram_total_gb: ramTotalGB,
+      ram_used_mb: Math.round(memUsage.rss / (1024 * 1024)),
+      ram_total_gb: (os.totalmem() / (1024 * 1024 * 1024)).toFixed(1),
       active_bots: this.getConnectedSessionsCount()
     };
-
     this.emitToUser(username, 'metrics_update', data);
   }
 
   startGlobalMetricsBroadcast() {
     setInterval(() => {
-      for (const username of this.sessions.keys()) {
-        this.emitUserMetrics(username);
-      }
+      for (const username of this.sessions.keys()) this.emitUserMetrics(username);
     }, 5000);
   }
 
   async startSession(username, requestPairing = false) {
     const user = db.getUser(username);
-    if (!user || user.status === 'suspended') {
-      return { success: false, message: 'Usuario no existe o está suspendido' };
-    }
+    if (!user || user.status === 'suspended') return { success: false, message: 'Usuario no activo' };
 
     if (this.sessions.has(username)) {
       const existing = this.sessions.get(username);
-      if (existing.status === 'connected') {
-        return { success: true, message: 'Sesión ya conectada', alreadyConnected: true };
-      }
+      if (existing.status === 'connected') return { success: true, message: 'Sesión ya conectada' };
     }
 
     if (this.reconnectTimers.has(username)) {
@@ -152,10 +134,8 @@ class BotManager {
       this.reconnectTimers.delete(username);
     }
 
-    const sessionDir = process.env.RAILWAY_ENVIRONMENT ? path.join(__dirname, '..', 'data', 'sessions', username) : path.join(__dirname, '..', 'sessions', username);
-    if (!fs.existsSync(sessionDir)) {
-      fs.mkdirSync(sessionDir, { recursive: true });
-    }
+    const sessionDir = getSessionDir(username);
+    if (!fs.existsSync(sessionDir)) fs.mkdirSync(sessionDir, { recursive: true });
 
     const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
     const { version } = await fetchLatestBaileysVersion();
@@ -189,59 +169,45 @@ class BotManager {
           sessionData.pairingCode = code;
           this.emitToUser(username, 'pairing_code', { code });
         } catch (err) {
-          console.error(`[Pairing Error] ${username}:`, err.message);
-          this.emitToUser(username, 'session_error', { message: 'Error solicitando Pairing Code' });
+          this.emitToUser(username, 'session_error', { message: 'Error en Pairing Code' });
         }
       }, 1500);
     }
 
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
-
       if (qr) {
         try {
           const qrDataUrl = await qrcode.toDataURL(qr);
           sessionData.qrDataUrl = qrDataUrl;
           this.emitToUser(username, 'qr_update', { qr: qrDataUrl });
-        } catch (e) {
-          console.error(`[QR Gen Error] ${username}:`, e.message);
-        }
+        } catch (e) {}
       }
 
       if (connection === 'open') {
         sessionData.status = 'connected';
         sessionData.connectedAt = Date.now();
-        sessionData.pairingCode = null;
-        sessionData.qrDataUrl = null;
         db.updateLastConnected(username);
-
         this.emitToUser(username, 'connection_status', { status: 'connected' });
         this.emitUserMetrics(username);
         console.log(`[Baileys] Sesión lista y conectada: ${username} (+${user.phone})`);
       }
 
       if (connection === 'close') {
-        const statusCode = lastDisconnect?.error?.output?.statusCode;
-        const isLoggedOut = statusCode === DisconnectReason.loggedOut;
-
+        const isLoggedOut = lastDisconnect?.error?.output?.statusCode === DisconnectReason.loggedOut;
         sessionData.status = 'disconnected';
         sessionData.connectedAt = null;
         this.emitToUser(username, 'connection_status', { status: 'disconnected' });
 
         if (isLoggedOut) {
           console.log(`[Baileys] Sesión cerrada (LoggedOut): ${username}`);
-          db.updateLastError(username, 'Sesión cerrada (LoggedOut)');
           this.cleanupSessionFolder(username);
           this.sessions.delete(username);
         } else {
-          db.updateLastError(username, `Desconexión temporal (${statusCode || 'red'})`);
-          const currentUser = db.getUser(username);
-          if (currentUser && currentUser.status === 'active') {
-            console.log(`[Baileys] Reintentando reconexión en 5s para: ${username}`);
+          const cu = db.getUser(username);
+          if (cu && cu.status === 'active') {
             const timer = setTimeout(() => {
-              this.startSession(username, false).catch((err) => {
-                console.error(`[Reconnection Error] ${username}:`, err.message);
-              });
+              this.startSession(username, false).catch(() => {});
             }, 5000);
             this.reconnectTimers.set(username, timer);
           }
@@ -251,34 +217,58 @@ class BotManager {
 
     sock.ev.on('creds.update', saveCreds);
 
-    // Evento de Bienvenida en Grupos
+    // Rastreador de reacciones del Comunicador
+    sock.ev.on('messages.reaction', async (reactions) => {
+      try {
+        if (!reactions) return;
+        for (const r of reactions) {
+          const msgId = r.key?.id;
+          const emoji = r.reaction?.text;
+          if (!msgId || !emoji) continue;
+          const notice = db.getNoticeByMessageId(msgId);
+          if (!notice || notice.status !== 'active') continue;
+          const pJid = r.key?.participant || r.participant || r.key?.remoteJid;
+          if (!pJid) continue;
+          db.recordNoticeReaction(notice.id, pJid, emoji);
+
+          const meta = await sock.groupMetadata(notice.group_jid);
+          const reacted = new Set(db.getNoticeReactions(notice.id).map(x => x.participant_jid.split('@')[0].split(':')[0]));
+          const botClean = sock.user.id.split('@')[0].split(':')[0];
+          const senderClean = notice.sender_jid.split('@')[0].split(':')[0];
+          const pending = meta.participants.filter(p => {
+            const c = p.id.split('@')[0].split(':')[0];
+            return c !== botClean && c !== senderClean && !reacted.has(c);
+          });
+          if (pending.length === 0) {
+            db.updateNoticeNextRun(notice.id, null, notice.reminder_count, 'completed');
+            await sock.sendMessage(notice.group_jid, { text: '🎉 *¡TODOS ENTERADOS!*
+
+Todos los integrantes confirmaron con su reacción.' });
+          }
+        }
+      } catch (e) {}
+    });
+
+    // Bienvenida en grupos
     sock.ev.on('group-participants.update', async ({ id, participants, action }) => {
       try {
         if (action !== 'add') return;
-        const groupSettings = db.getGroupSettings(id);
-        if (!groupSettings || groupSettings.welcome !== 1) return;
-
-        const defaultWelcome = '¡Hola @user! Bienvenido(a) al grupo. Por favor revisa las reglas y los horarios.';
-        const welcomeTemplate = groupSettings.welcome_text || defaultWelcome;
-
-        for (const userJid of participants) {
-          const mentionText = `@${userJid.split('@')[0]}`;
-          const finalMsg = welcomeTemplate.replace(/@user/gi, mentionText);
-          await sock.sendMessage(id, { text: finalMsg, mentions: [userJid] });
+        const cfg = db.getGroupSettings(id);
+        if (!cfg || cfg.welcome !== 1) return;
+        const tpl = cfg.welcome_text || '¡Hola @user! Bienvenido(a) al grupo.';
+        for (const uJid of participants) {
+          const msg = tpl.replace(/@user/gi, `@${uJid.split('@')[0]}`);
+          await sock.sendMessage(id, { text: msg, mentions: [uJid] });
         }
-      } catch (err) {
-        console.error('[Welcome Error]', err.message);
-      }
+      } catch (e) {}
     });
 
-    // Escucha universal y triaje de mensajes
+    // Mensajes entrantes
     sock.ev.on('messages.upsert', async ({ messages }) => {
       try {
         if (!messages || messages.length === 0) return;
-
         for (const msg of messages) {
           if (!msg || !msg.message) continue;
-
           const unwrapped = unwrapMessage(msg.message);
           if (unwrapped.audioMessage) continue;
 
@@ -289,38 +279,29 @@ class BotManager {
           const senderJid = msg.key.participant || remoteJid;
           const senderPhone = senderJid.split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
           const authorizedPhone = user.phone.replace(/[^0-9]/g, '');
-
           const isOwner = isFromMe || (normalizePhone(senderPhone) === normalizePhone(authorizedPhone));
-          const messageContent = extractMessageText(msg).trim();
+
+          const messageContent = extractMessageText(msg);
           if (!messageContent) continue;
 
-          // ================= MUNDO 1: GRUPOS (@g.us) ================= //
+          // Grupos
           if (isGroup) {
             const groupSettings = db.getGroupSettings(remoteJid) || {};
-
-            // 1.1 Filtro Anti-Link de WhatsApp
             if (groupSettings.antilink === 1 && !isFromMe) {
               const hasLink = /chat\.whatsapp\.com\/[a-zA-Z0-9]+/i.test(messageContent);
               if (hasLink) {
                 const isAdmin = await isSenderAdmin(sock, remoteJid, senderJid);
                 if (!isAdmin) {
-                  const botAdmin = await isBotAdmin(sock, remoteJid);
-                  if (botAdmin) {
-                    try {
-                      await sock.sendMessage(remoteJid, { delete: msg.key });
-                      await sock.groupParticipantsUpdate(remoteJid, [senderJid], 'remove');
-                      await sock.sendMessage(remoteJid, {
-                        text: `🛡️ @${senderPhone} fue expulsado automáticamente por enviar enlaces de WhatsApp prohibidos.`,
-                        mentions: [senderJid]
-                      });
-                    } catch (e) {}
-                  }
+                  try {
+                    await sock.sendMessage(remoteJid, { delete: msg.key });
+                    await sock.groupParticipantsUpdate(remoteJid, [senderJid], 'remove');
+                    await sock.sendMessage(remoteJid, { text: `🛡️ @${senderPhone} expulsado por enviar enlaces.`, mentions: [senderJid] });
+                  } catch (e) {}
                   continue;
                 }
               }
             }
 
-            // 1.2 Comandos dentro del grupo
             if (messageContent.startsWith('.')) {
               console.log(`👥 [Comando Grupo] ${remoteJid} | De: ${senderPhone} | Texto: "${messageContent}"`);
               await handleGroupCommand(sock, msg, messageContent, remoteJid, senderJid, user, isOwner);
@@ -328,90 +309,68 @@ class BotManager {
             continue;
           }
 
-          // ================= MUNDO 2: CHATS PRIVADOS ================= //
-
-          // 2.1 Dueño del Bot ejecutando Comandos
+          // Privado Dueño
           if (messageContent.startsWith('.')) {
-            console.log(`📩 [Comando Privado] ${username} | De: ${senderPhone || 'Tú (Web/PC)'} | Texto: "${messageContent}"`);
-
-            if (!isOwner) {
-              console.log(`⚠️ Comando ignorado: ${senderPhone} no es el dueño.`);
-              continue;
-            }
+            console.log(`📩 [Comando Privado] ${username} | De: ${senderPhone || 'Tú'} | Texto: "${messageContent}"`);
+            if (!isOwner) continue;
 
             const result = await handleCommand(sock, msg, messageContent, sessionData, this);
-
             if (!result || !result.success) {
-              try {
-                await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } });
-              } catch (e) {}
+              try { await sock.sendMessage(remoteJid, { react: { text: '❌', key: msg.key } }); } catch (e) {}
+              const reason = result?.reason || `El comando "${messageContent.split(' ')[0]}" no existe.`;
+              const suggestion = result?.suggestion || '• Escribe *.menu* para abrir el panel.
+• Escribe *.guia* para ver el instructivo.';
+              await sock.sendMessage(remoteJid, { text: `❌ *COMANDO NO VÁLIDO*
 
-              const errorReason = result?.reason || `El comando "${messageContent.split(' ')[0]}" no existe en el sistema.`;
-              const errorSolution = result?.suggestion || `• Escribe *.menu* para abrir el panel principal.\n• Escribe *.guia* para ver el paso a paso.\n• Para configurar un anuncio usa: *.setslot 1 <texto o foto>*\n• Para activarlo usa: *.iniciar 1*\n• Para probarlo usa: *.probarslot 1*`;
+⚠️ *Razón:* ${reason}
 
-              const helpResponse = `❌ *COMANDO NO VÁLIDO*\n\n⚠️ *Razón:* ${errorReason}\n\n💡 *Cómo solucionarlo:*\n${errorSolution}`;
-              await sock.sendMessage(remoteJid, { text: helpResponse }, { quoted: msg });
+💡 *Cómo solucionarlo:*
+${suggestion}` }, { quoted: msg });
             } else {
-              try {
-                await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } });
-              } catch (e) {}
+              try { await sock.sendMessage(remoteJid, { react: { text: '✅', key: msg.key } }); } catch (e) {}
             }
             continue;
           }
 
-          // 2.2 Clientes externos en Privado: Vendedor con IA (Gemini 2.5 Flash)
+          // Privado Cliente Externo (IA Ventas)
           if (!isOwner && !isFromMe) {
-            const aiEnabled = db.isAIActive(username);
-            if (!aiEnabled) continue;
-
+            if (!db.isAIActive(username)) continue;
             const lastTime = lastAIReplyMap.get(remoteJid) || 0;
             if (Date.now() - lastTime < 3000) continue;
             lastAIReplyMap.set(remoteJid, Date.now());
 
-            console.log(`🤖 [Cliente Privado] Mensaje de +${senderPhone}: "${messageContent}"`);
-
+            console.log(`🤖 [Cliente Privado] +${senderPhone}: "${messageContent}"`);
             try {
               await sock.sendPresenceUpdate('composing', remoteJid);
               const aiReply = await aiService.generateSalesResponse(username, messageContent);
-              if (aiReply) {
-                await sock.sendMessage(remoteJid, { text: aiReply });
-                console.log(`🤖 [IA Gemini] Respondido con éxito a +${senderPhone}`);
-              }
-            } catch (err) {
-              console.error('[AI Reply Error]', err.message);
-            }
+              if (aiReply) await sock.sendMessage(remoteJid, { text: aiReply });
+            } catch (err) {}
           }
         }
       } catch (err) {
-        console.error(`[Messages Upsert Error] ${username}:`, err.message);
+        console.error('[Upsert Error]', err.message);
       }
     });
 
-    return { success: true, message: 'Motor de sesión Baileys inicializado' };
+    return { success: true, message: 'Motor iniciado' };
   }
 
   async logoutSession(username) {
     const session = this.sessions.get(username);
     if (session && session.sock) {
-      try {
-        await session.sock.logout();
-      } catch (e) {}
+      try { await session.sock.logout(); } catch (e) {}
     }
     this.cleanupSessionFolder(username);
     this.sessions.delete(username);
     this.emitToUser(username, 'connection_status', { status: 'disconnected' });
-    return { success: true, message: 'Sesión desvinculada exitosamente' };
+    return { success: true, message: 'Desvinculado' };
   }
 
   cleanupSessionFolder(username) {
-    const sessionDir = process.env.RAILWAY_ENVIRONMENT ? path.join(__dirname, '..', 'data', 'sessions', username) : path.join(__dirname, '..', 'sessions', username);
-    try {
-      if (fs.existsSync(sessionDir)) {
-        fs.rmSync(sessionDir, { recursive: true, force: true });
-      }
-    } catch (e) {
-      console.error(`[Cleanup Error] ${username}:`, e.message);
-    }
+    const p1 = path.join(__dirname, '..', 'sessions', username);
+    const p2 = path.join(__dirname, '..', 'data', 'sessions', username);
+    try { if (fs.existsSync(p1)) fs.rmSync(p1, { recursive: true, force: true }); } catch (e) {}
+    try { if (fs.existsSync(p2)) fs.rmSync(p2, { recursive: true, force: true }); } catch (e) {}
   }
 
   initAllActiveSessions() {
@@ -419,8 +378,8 @@ class BotManager {
     const users = db.getAllUsers();
     for (const user of users) {
       if (user.status === 'active') {
-        const sessionDir = path.join(__dirname, '..', 'sessions', user.username);
-        const credsFile = path.join(sessionDir, 'creds.json');
+        const dir = getSessionDir(user.username);
+        const credsFile = path.join(dir, 'creds.json');
         if (fs.existsSync(credsFile)) {
           console.log(`[BotManager] Autoconectando sesión: ${user.username}`);
           this.startSession(user.username, false).catch(err => {
