@@ -127,7 +127,7 @@ async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, is
 
     if (isTracking) {
       const tTxt = initialMins < 60 ? `${initialMins} minutos` : `${Math.floor(initialMins/60)} hora(s)`;
-      const body = `╭┈┈⊰ 📢 *AVISO DE ADMINISTRACIÓN* 📢\n┊\n┊ ${cMsg}\n┊\n╰┈┈┈┈┈┈┈┈┈⊰\n\n📌 *CONFIRMACIÓN DE LECTURA OBLIGATORIA*\n👉 Para confirmar, *reacciona con cualquier emoji* a este mensaje.\n⏳ *Plazo para confirmar:* Tienes *${tTxt}*.\n⚠️ *Aviso:* Quienes no confirmen recibirán recordatorios automáticos por privado cada ${intervalHours} horas.`;
+      const body = `╭┈┈⊰ 📢 *AVISO DE ADMINISTRACIÓN* 📢\n┊\n┊ ${cMsg}\n┊\n╰┈┈┈┈┈┈┈┈┈⊰\n\n📌 *CONFIRMACIÓN DE LECTURA OBLIGATORIA*\n👉 Para confirmar, *reacciona con cualquier emoji* a este mensaje.\n⏳ *Plazo para confirmar:* Tienes *${tTxt}*.\n⚠️ *Aviso:* Quienes no confirmen recibirán recordatorios automáticos hasta registrar su confirmación.`;
       const sent = await sock.sendMessage(groupJid, { text: body, mentions: all });
       const dead = new Date(Date.now() + (initialMins * 60000)).toISOString().replace('T', ' ').substring(0, 19);
       db.createNotice({ username: user.username, group_jid: groupJid, group_name: meta.subject || 'Grupo', message_id: sent.key.id, sender_jid: senderJid, text: cMsg, deadline_at: dead, reminder_interval_hours: intervalHours });
