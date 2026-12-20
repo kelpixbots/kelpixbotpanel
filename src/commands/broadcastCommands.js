@@ -487,14 +487,9 @@ async function handleBroadcastCommand(sock, msg, text, sessionData) {
       };
     }
 
-    let nextRun = null;
-    if (slot.schedule_type === 'fixed') {
-      nextRun = getNextFixedHourRun(slot.fixed_hours || '09:00');
-    } else {
-      nextRun = getNextIntervalRun(slot.interval_minutes || 240);
-    }
-
-    db.setSlotActive(username, slotArg, true, nextRun);
+    // La primera corrida arranca de inmediato (en segundos)
+    const nowISO = new Date(Date.now() - 5000).toISOString().replace('T', ' ').substring(0, 19);
+    db.setSlotActive(username, slotArg, true, nowISO);
     await sock.sendMessage(remoteJid, {
       text: `🚀 *Slot ${slotArg} ACTIVADO con éxito*\n\n🎯 Grupos destino: *${targetGroups.length}*\n⏱️ Próximo lanzamiento programado: *${nextRun}* (con jitter aleatorio)\n🛡️ Pausa entre grupos: *15 a 30 segundos*\n📩 _Recibirás la tarjeta de 'Ronda Completa' en este chat al terminar cada difusión._`
     }, { quoted: msg });
