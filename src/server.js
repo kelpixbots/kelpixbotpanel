@@ -6,6 +6,14 @@ process.on('unhandledRejection', (reason) => {
   console.error('🛡️ [Reintento de WhatsApp protegido - Servidor sigue vivo]:', reason?.message || reason);
 });
 
+// Escudo protector contra caídas inesperadas de red en Node.js
+process.on('uncaughtException', (err) => {
+  console.error('🛡️ [Error protegido - Servidor sigue vivo]:', err.message);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('🛡️ [Reintento de WhatsApp protegido - Servidor sigue vivo]:', reason?.message || reason);
+});
+
 require('dotenv').config();
 const express = require('express');
 const http = require('http');
