@@ -50,15 +50,25 @@ class BroadcastScheduler {
     this.isProcessing = true;
     try {
       const dueSlots = db.getDueSlots();
-      if (!dueSlots || dueSlots.length === 0) { this.isProcessing = false; return; }
+      if (!dueSlots || dueSlots.length === 0) {
+        this.isProcessing = false;
+        return;
+      }
 
       for (const slot of dueSlots) {
         const session = this.botManager.sessions.get(slot.username);
         if (!session || session.status !== 'connected' || !session.sock) continue;
 
         let groups = [];
-        try { groups = JSON.parse(slot.target_groups || '[]'); } catch { groups = []; }
-        if (groups.length === 0) { db.setSlotActive(slot.username, slot.slot_number, false, null); continue; }
+        try {
+          groups = JSON.parse(slot.target_groups || '[]');
+        } catch (e) {
+          groups = [];
+        }
+        if (groups.length === 0) {
+          db.setSlotActive(slot.username, slot.slot_number, false, null);
+          continue;
+        }
 
         console.log(`🚀 [Difusión] Iniciando Slot ${slot.slot_number} de ${slot.username} hacia ${groups.length} grupos...`);
 
@@ -96,7 +106,6 @@ class BroadcastScheduler {
 
           this.botManager.emitUserMetrics(slot.username);
 
-          // Pausa Anti-Ban de 15 a 30 segundos entre grupo y grupo
           if (i < groups.length - 1) {
             const pauseTime = getRandomGroupDelay();
             console.log(`🛡️ [Anti-Ban] Pausa de ${(pauseTime / 1000).toFixed(1)}s antes del próximo grupo...`);
@@ -104,7 +113,6 @@ class BroadcastScheduler {
           }
         }
 
-        // Programar la SIGUIENTE corrida después de haber terminado esta
         let nextRun = slot.schedule_type === 'fixed'
           ? getNextFixedHourRun(slot.fixed_hours || '09:00')
           : getNextIntervalRun(slot.interval_minutes || 240);
@@ -112,7 +120,6 @@ class BroadcastScheduler {
         db.updateSlotNextRun(slot.username, slot.slot_number, nextRun);
         this.botManager.emitUserMetrics(slot.username);
 
-        // Enviar tarjeta de reporte limpia al chat privado del dueño
         try {
           const botUserJid = session.sock.user?.id ? session.sock.user.id.split(':')[0] + '@s.whatsapp.net' : null;
           const ownerClean = (session.phone || '').replace(/[^0-9]/g, '') + '@s.whatsapp.net';
@@ -121,11 +128,11 @@ class BroadcastScheduler {
           const nextTimeStr = formatNextRunCDMX(nextRun);
           const durationFormatted = formatDuration(Date.now() - startTime);
 
-          const report = `✅ *Slot ${slot.slot_number} · ronda completa*
-████████████ 100%
-📨 *${sent + failed}/${groups.length} grupos* · ✅ *${sent}* · ❌ *${failed}*
-⏱️ Tardó *${durationFormatted}*
-🔄 Sigue solo: próxima ronda a las *${nextTimeStr}*`;
+          const report = `✅ *Slot ${slot.slot_number} · ronda completa*\n` +
+            `████████████ 100%\n` +
+            `📨 *${sent + failed}/${groups.length} grupos* · ✅ *${sent}* · ❌ *${failed}*\n` +
+            `⏱️ Tardó *${durationFormatted}*\n` +
+            `🔄 Sigue solo: próxima ronda a las *${nextTimeStr}*`;
 
           await session.sock.sendMessage(targetOwner, { text: report });
           console.log(`📋 [Reporte] Tarjeta de ronda completa enviada con éxito a ${targetOwner}`);
@@ -133,8 +140,11 @@ class BroadcastScheduler {
           console.error('[Error enviando reporte al dueño]', repErr.message);
         }
       }
-    } catch (e) { console.error('[Scheduler Error]', e); }
-    finally { this.isProcessing = false; }
+    } catch (e) {
+      console.error('[Scheduler Error]', e);
+    } finally {
+      this.isProcessing = false;
+    }
   }
 
   // 2. Comunicador (.n con seguimiento)
@@ -143,7 +153,10 @@ class BroadcastScheduler {
     this.isProcessingNotices = true;
     try {
       const dueNotices = db.getDueNotices();
-      if (!dueNotices || dueNotices.length === 0) { this.isProcessingNotices = false; return; }
+      if (!dueNotices || dueNotices.length === 0) {
+        this.isProcessingNotices = false;
+        return;
+      }
 
       for (const notice of dueNotices) {
         const session = this.botManager.sessions.get(notice.username);
@@ -164,32 +177,22 @@ class BroadcastScheduler {
 
           if (pending.length === 0) {
             db.updateNoticeNextRun(notice.id, null, notice.reminder_count, 'completed');
-            await session.sock.sendMessage(notice.group_jid, {
-              text: '🎉 *¡TODOS ENTERADOS!*
-
-Todos los integrantes han confirmado de enterados con su reacción al comunicado.'
-            });
+            const doneNotice = '🎉 *¡TODOS ENTERADOS!*\n\nTodos los integrantes han confirmado de enterados con su reacción al comunicado.';
+            await session.sock.sendMessage(notice.group_jid, { text: doneNotice });
             continue;
           }
 
           const newCount = notice.reminder_count + 1;
           const cleanPendingMentions = pending.map(p => p.id.split(':')[0] + '@s.whatsapp.net');
 
-          let listTags = pending.slice(0, 40).map(p => `• @${p.id.split('@')[0].split(':')[0]}`).join('
-');
-          if (pending.length > 40) listTags += `
-... y ${pending.length - 40} personas más.`;
+          let listTags = pending.slice(0, 40).map(p => `• @${p.id.split('@')[0].split(':')[0]}`).join('\n');
+          if (pending.length > 40) listTags += `\n... y ${pending.length - 40} personas más.`;
 
-          const groupReminder = `⚠️ *RECORDATORIO DE COMUNICADO* ⚠️
-
-📢 *Aviso pendiente:*
-"${notice.text}"
-
-⏳ *Faltan las siguientes personas de reaccionar:*
-${listTags}
-
-👉 *Favor de reaccionar con cualquier emoji al mensaje de arriba para confirmar de enterados.*
-🔄 _Recordatorio #${newCount} de ${notice.max_reminders}._`;
+          const groupReminder = `⚠️ *RECORDATORIO DE COMUNICADO* ⚠️\n\n` +
+            `📢 *Aviso pendiente:*\n"${notice.text}"\n\n` +
+            `⏳ *Faltan las siguientes personas de reaccionar:*\n${listTags}\n\n` +
+            `👉 *Favor de reaccionar con cualquier emoji al mensaje de arriba para confirmar de enterados.*\n` +
+            `🔄 _Recordatorio #${newCount} de ${notice.max_reminders}._`;
 
           await session.sock.sendMessage(notice.group_jid, {
             text: groupReminder,
@@ -200,9 +203,7 @@ ${listTags}
           if (newCount >= notice.max_reminders) {
             db.updateNoticeNextRun(notice.id, null, newCount, 'expired');
             await session.sock.sendMessage(notice.group_jid, {
-              text: `⚠️ *Plazo de seguimiento finalizado*
-
-Se cumplió el límite de recordatorios. Hubo ${pending.length} integrantes que no confirmaron.`
+              text: `⚠️ *Plazo de seguimiento finalizado*\n\nSe cumplió el límite de recordatorios. Hubo ${pending.length} integrantes que no confirmaron.`
             });
           } else {
             const intervalHours = notice.reminder_interval_hours || 4;
@@ -213,8 +214,11 @@ Se cumplió el límite de recordatorios. Hubo ${pending.length} integrantes que 
           console.error('[Notice Error]', err.message);
         }
       }
-    } catch (e) { console.error('[Notice Fatal]', e); }
-    finally { this.isProcessingNotices = false; }
+    } catch (e) {
+      console.error('[Notice Fatal]', e);
+    } finally {
+      this.isProcessingNotices = false;
+    }
   }
 }
 
