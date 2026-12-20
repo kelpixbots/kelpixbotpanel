@@ -127,7 +127,8 @@ class BotManager {
       printQRInTerminal: false,
       auth: state,
       browser: ['Ubuntu', 'Chrome', '120.0.6099.109'],
-      syncFullHistory: false
+      syncFullHistory: false,
+      getMessage: async () => undefined
     });
 
     const sData = { sock, username, phone: u.phone, status: 'connecting', pairingCode: null, qrDataUrl: null, connectedAt: null };
