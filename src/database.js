@@ -267,6 +267,12 @@ const dbRepo = {
   getNoticeReactions: (noticeId) => {
     return db.prepare('SELECT * FROM notice_reactions WHERE notice_id = ?').all(noticeId);
   },
+    cancelActiveNotices: (groupJid) => {
+    return db.prepare("UPDATE notices SET status = 'expired' WHERE group_jid = ? AND status = 'active'").run(groupJid);
+  },
+  cancelNoticeByMessageId: (msgId) => {
+    return db.prepare("UPDATE notices SET status = 'expired' WHERE message_id = ?").run(msgId);
+  },
   getDueNotices: () => {
     return db.prepare(`
       SELECT * FROM notices 

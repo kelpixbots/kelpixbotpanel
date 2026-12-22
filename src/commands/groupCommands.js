@@ -117,6 +117,26 @@ async function handleGroupCommand(sock, msg, text, groupJid, senderJid, user, is
     return reply(`✅ Modo cambiado a [${sub.toUpperCase()}].`);
   }
 
+    // Detener recordatorios del comunicado (.cancelarn / .detenern / .n parar)
+  if (cmd === '.cancelarn' || cmd === '.detenern' || cmd === '.pararn' || (cmd === '.n' && ['parar', 'cancelar', 'detener', 'stop'].includes(sub))) {
+    if (!admin) return reply('❌ Solo administradores pueden detener los recordatorios.');
+
+    const quotedMsgId = msg.message?.extendedTextMessage?.contextInfo?.stanzaId;
+    let res = null;
+    if (quotedMsgId) {
+      res = db.cancelNoticeByMessageId(quotedMsgId);
+    }
+    if (!res || res.changes === 0) {
+      res = db.cancelActiveNotices(groupJid);
+    }
+
+    if (res && res.changes > 0) {
+      return reply('🛑 *RECORDATORIOS DETENIDOS*\n\nSe han cancelado los recordatorios de este comunicado. El bot ya no insistirá ni volverá a etiquetar a los miembros pendientes.');
+    } else {
+      return reply('ℹ️ No hay ningún comunicado activo con recordatorios pendientes en este grupo.');
+    }
+  }
+
   // 4. Comunicador .n con formato limpio
   if (cmd === '.n') {
     if (!admin) return reply('❌ Solo administradores.');
