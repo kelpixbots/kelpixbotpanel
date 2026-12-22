@@ -1,3 +1,36 @@
+
+async function sendTelegramAlert(text) {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const chatId = process.env.TELEGRAM_CHAT_ID;
+  if (!token || !chatId) return;
+  try {
+    await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML' })
+    });
+    console.log('📬 [Alerta Telegram] Notificación de desconexión enviada.');
+  } catch (err) {
+    console.error('❌ [Telegram Error]', err.message);
+  }
+}
+
+async function sendWhatsAppAdminAlert(botManager, text) {
+  const adminPhone = (process.env.ADMIN_NOTIFICATION_PHONE || '').replace(/[^0-9]/g, '');
+  if (!adminPhone) return;
+  const targetJid = adminPhone + '@s.whatsapp.net';
+
+  for (const [uname, session] of botManager.sessions.entries()) {
+    if (session.status === 'connected' && session.sock) {
+      try {
+        await session.sock.sendMessage(targetJid, { text });
+        console.log(`📱 [Alerta WhatsApp] Enviada a tu número +${adminPhone} desde la sesión ${uname}`);
+        return;
+      } catch (e) {}
+    }
+  }
+}
+
 const {
   default: makeWASocket,
   useMultiFileAuthState,
@@ -158,6 +191,17 @@ class BotManager {
         console.log(`[Baileys] Sesión lista y conectada: ${username} (+${u.phone})`);
       }
       if (connection === 'close') {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+        const reasonStr = isLoggedOut ? 'Sesión cerrada (LoggedOut)' : `Desconexión de red (${statusCode || 'red'})`;
+        const timeStr = new Intl.DateTimeFormat('es-MX', { timeZone: 'America/Mexico_City', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(new Date());
+
+        const tMsg = `🚨 <b>ALERTA DE DESCONEXIÓN - BOT MAESTRO</b>\n\n👤 <b>Usuario:</b> ${username}\n📱 <b>Teléfono:</b> +${user.phone}\n⚠️ <b>Causa:</b> ${reasonStr}\n⏰ <b>Hora:</b> ${timeStr} (CDMX)`;
+        const wMsg = `🚨 *ALERTA DE DESCONEXIÓN - BOT MAESTRO*\n\n👤 *Usuario:* ${username}\n📱 *Teléfono:* +${user.phone}\n⚠️ *Causa:* ${reasonStr}\n⏰ *Hora:* ${timeStr} (CDMX)\n\n👉 Entra a tu panel para re-vincular si fue cerrada.`;
+
+        sendTelegramAlert(tMsg);
+        sendWhatsAppAdminAlert(this, wMsg);
+
         const loggedOut = lastDisconnect?.error?.output?.statusCode === DisconnectReason.loggedOut;
         sData.status = 'disconnected';
         sData.connectedAt = null;
