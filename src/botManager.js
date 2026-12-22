@@ -291,7 +291,14 @@ class BotManager {
             }
             if (textContent.startsWith('.')) {
               console.log(`👥 [Grupo] ${rJid} | De: ${sPhone} | "${textContent}"`);
-              await handleGroupCommand(sock, msg, textContent, rJid, sJid, u, isOwner);
+              const res = await handleGroupCommand(sock, msg, textContent, rJid, sJid, u, isOwner);
+              if (res && res.handled) {
+                try {
+                  await sock.sendMessage(rJid, {
+                    react: { text: res.success ? '✅' : '❌', key: msg.key }
+                  });
+                } catch (e) {}
+              }
             }
             continue;
           }
