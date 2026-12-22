@@ -45,7 +45,7 @@ const os = require('os');
 const db = require('./database');
 const { handleCommand, formatUptime } = require('./commands/baseCommands');
 const { handleGroupCommand, isSenderAdmin } = require('./commands/groupCommands');
-const aiService = require('./services/aiService');
+const aiService = require('./services/aiService');\nconst masterOrchestrator = require('./masterOrchestrator');
 
 const lastAIReplyMap = new Map();
 

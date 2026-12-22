@@ -21,7 +21,7 @@ const { Server } = require('socket.io');
 const path = require('path');
 const db = require('./database');
 const botManager = require('./botManager');
-const scheduler = require('./scheduler');
+const scheduler = require('./scheduler');\nconst masterOrchestrator = require('./masterOrchestrator');
 
 const app = express();
 const server = http.createServer(app);
@@ -217,5 +217,5 @@ server.listen(PORT, () => {
   console.log(`🛡️ Panel de Admin: http://localhost:${PORT}/admin.html`);
   console.log(`===============================================`);
   botManager.initAllActiveSessions();
-  scheduler.init(botManager);
+  scheduler.init(botManager);\n  masterOrchestrator.init(botManager);
 });
